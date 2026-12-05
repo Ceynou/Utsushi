@@ -1,0 +1,236 @@
+//! Utsushi (写し): transcribe scanned Japanese books. Open scans (PDF, ZIP, pictures incl.
+//! AVIF and JPEG XL), read them with PP-OCRv6 manga and Muscgab's CharSpot, check and correct
+//! each line beside its picture, add ruby, and export a publisher-style EPUB 3.
+
+mod app;
+mod bookviews;
+mod editor;
+mod epub;
+mod layout;
+mod model;
+mod ocr;
+mod sample;
+mod sources;
+mod structure;
+mod tools;
+mod auto;
+mod monoruby;
+mod dict;
+mod keys;
+mod checkview;
+mod views;
+mod vtext;
+mod worker;
+
+use std::path::PathBuf;
+
+fn main() -> eframe::Result<()> {
+    let mut screenshot = None;
+    let mut open = vec![];
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--screenshot" => screenshot = args.next().map(PathBuf::from),
+            "--view" => std::env::set_var("UTSUSHI_VIEW", args.next().unwrap_or_default()),
+            "--read" => {
+                // read one picture or scan from the command line and print the lines
+                let p = PathBuf::from(args.next().unwrap_or_default());
+                std::process::exit(cli_read(&p));
+            }
+            "--sample-epub" => {
+                // write the sample book as an EPUB (and its text), to check the export
+                let out = PathBuf::from(args.next().unwrap_or_else(|| "sample.epub".into()));
+                let mut pr = sample::sample_project();
+                // exercise the cover and picture pages too
+                let mut cover = pr.pages[0].clone();
+                cover.role = model::PageRole::Cover;
+                cover.lines.clear();
+                let mut pic = cover.clone();
+                pic.role = model::PageRole::Illustration;
+                pr.pages.insert(0, cover);
+                pr.pages.push(pic);
+                let book = structure::build(&pr);
+                let load = |i: usize| sources::load_page(&pr.pages[i].source, 300);
+                let r = epub::write(&pr, &book, &out, &load, &|_| {});
+                let _ = std::fs::write(out.with_extension("txt"), structure::to_aozora(&pr, &book));
+                let _ = std::fs::write(out.with_extension("html"), epub::html(&pr, &book));
+                match r {
+                    Ok(w) => println!("{} chapters, {} pictures, {} bytes", w.chapters, w.pictures, w.bytes),
+                    Err(e) => eprintln!("{e:#}"),
+                }
+                std::process::exit(0);
+            }
+            "--make-project" => {
+                // read scans with the default settings and save them as a project (for testing)
+                let out = PathBuf::from(args.next().unwrap_or_else(|| "project.json".into()));
+                let scans: Vec<PathBuf> = args.by_ref().map(PathBuf::from).collect();
+                std::process::exit(make_project(&out, &scans));
+            }
+            "--export" => {
+                // guess page types, mark titles and write an EPUB from a project (for testing)
+                let prj = PathBuf::from(args.next().unwrap_or_default());
+                let out = PathBuf::from(args.next().unwrap_or_else(|| "book.epub".into()));
+                let mut pr = match model::Project::load(&prj) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    }
+                };
+                let changed = auto::guess_roles(&mut pr);
+                let toc = auto::toc_entries(&pr);
+                for i in 0..pr.pages.len() {
+                    let others: Vec<model::Page> = pr.pages.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, p)| p.clone()).collect();
+                    let refs: Vec<&model::Page> = others.iter().collect();
+                    auto::mark_page(&mut pr.pages[i], &toc, &refs);
+                }
+                println!("{changed} page type(s) guessed:");
+                for (i, p) in pr.pages.iter().enumerate() {
+                    println!("  {}: {:?} {:?}", i + 1, p.role, p.stats.map(|s| (s.ink, s.color)));
+                }
+                let book = structure::build(&pr);
+                for c in &book.chapters {
+                    println!("chapter 「{}」 {} blocks{}", c.title, c.blocks.len(), if c.afterword { " (afterword)" } else { "" });
+                }
+                let load = |i: usize| sources::load_page(&pr.pages[i].source, 300);
+                match epub::write(&pr, &book, &out, &load, &|_| {}) {
+                    Ok(w) => println!("{} chapters, {} pictures, {} bytes", w.chapters, w.pictures, w.bytes),
+                    Err(e) => eprintln!("{e:#}"),
+                }
+                let _ = std::fs::write(out.with_extension("txt"), structure::to_aozora(&pr, &book));
+                std::process::exit(0);
+            }
+            "--write-sample" => {
+                let p = PathBuf::from(args.next().unwrap_or_else(|| "sample.png".into()));
+                let ok = sample::sample_page(1).save(&p).is_ok();
+                std::process::exit(if ok { 0 } else { 1 });
+            }
+            "-h" | "--help" => {
+                println!("Utsushi: transcribe scanned Japanese books into EPUB.\n\nUsage: utsushi [project.utsushi.json | scans…] [--screenshot out.png]\n       utsushi --read <picture>   (print what the OCR reads)");
+                return Ok(());
+            }
+            other => open.push(PathBuf::from(other)),
+        }
+    }
+    if screenshot.is_some() && std::env::var_os("DISPLAY").is_some() {
+        // a screenshot run must not depend on the screen being shown: use X11 without vsync
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    }
+    let mut options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Utsushi — book scan transcription")
+            .with_inner_size([1366.0, 768.0])
+            .with_min_inner_size([960.0, 540.0]),
+        ..Default::default()
+    };
+    if screenshot.is_some() {
+        options.glow_options.vsync = false;
+        options.viewport = options.viewport.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            options.viewport = options.viewport.with_window_level(eframe::egui::WindowLevel::AlwaysOnBottom);
+        }
+    }
+    eframe::run_native("Utsushi", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open)))))
+}
+
+fn make_project(out: &std::path::Path, scans: &[PathBuf]) -> i32 {
+    // a project file is read again as it is (its pages may be split spreads)
+    let mut pr = match scans.first().filter(|p| p.extension().is_some_and(|e| e == "json")) {
+        Some(p) => match model::Project::load(p) {
+            Ok(pr) => pr,
+            Err(e) => {
+                eprintln!("{e:#}");
+                return 1;
+            }
+        },
+        None => model::Project::default(),
+    };
+    if pr.pages.is_empty() {
+        let (srcs, problems) = sources::import_paths(scans);
+        for e in problems {
+            eprintln!("{e}");
+        }
+        for s in srcs {
+            let id = pr.new_id();
+            pr.pages.push(model::Page::new(id, s));
+        }
+    }
+    let cfg = worker::Config { settings: pr.detect.clone(), zones: vec![], vertical_book: true, model_dir: String::new(), charspot_dir: String::new(), pdf_dpi: 300 };
+    let (mut engine, mut charspot) = (None, None);
+    for i in 0..pr.pages.len() {
+        let job = worker::Job { page_index: i, page_id: pr.pages[i].id, source: pr.pages[i].source.clone(), keep_boxes: None };
+        match worker::read_page(&mut engine, &mut charspot, &job, &cfg, &|_| {}) {
+            Ok((mut lines, size, _, stats)) => {
+                for l in lines.iter_mut() {
+                    l.id = pr.new_id();
+                }
+                let v = model::lines_vertical(&lines);
+                println!("page {}: {} lines, text runs {}", i + 1, lines.len(), match v { Some(true) => "vertically", Some(false) => "horizontally", None => "?" });
+                for l in &lines {
+                    println!("  [{:?} {} {:.0},{:.0} {:.0}x{:.0}] {}", l.kind, if l.vertical { "V" } else { "H" }, l.bbox.x0, l.bbox.y0, l.bbox.w(), l.bbox.h(), l.text);
+                }
+                let p = &mut pr.pages[i];
+                p.lines = lines;
+                p.size = Some(size);
+                p.status = model::PageStatus::Read;
+                p.stats = Some(stats);
+            }
+            Err(e) => eprintln!("page {}: {e:#}", i + 1),
+        }
+    }
+    match pr.save(out) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("{e:#}");
+            1
+        }
+    }
+}
+
+fn cli_read(p: &std::path::Path) -> i32 {
+    let (srcs, problems) = sources::import_paths(&[p.to_path_buf()]);
+    for e in problems {
+        eprintln!("{e}");
+    }
+    let Some(src) = srcs.first() else { return 2 };
+    let img = match sources::load_page(src, 300) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return 2;
+        }
+    };
+    let cfg = worker::Config {
+        settings: model::DetectSettings::default(),
+        zones: vec![],
+        vertical_book: true,
+        model_dir: String::new(),
+        charspot_dir: String::new(),
+        pdf_dpi: 300,
+    };
+    let mut engine = None;
+    let t = std::time::Instant::now();
+    let mut lines = match worker::find_lines(&mut engine, &img, &cfg, 0) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e:#}");
+            return 1;
+        }
+    };
+    let Some(e) = engine.as_mut() else { return 1 };
+    for l in lines.iter_mut().filter(|l| l.kind != model::LineKind::Ignore) {
+        if let Ok((t, c)) = e.recognize(&img, &l.bbox) {
+            l.text = t.clone();
+            l.ocr_text = t;
+            l.chars = c;
+        }
+    }
+    let n = ocr::attach_ruby(&mut lines);
+    ocr::reading_order(&mut lines, true);
+    println!("{}x{} page, {} lines, {} ruby placed, {:.1}s", img.width(), img.height(), lines.len(), n, t.elapsed().as_secs_f32());
+    for l in &lines {
+        println!("[{:?} {:.0},{:.0} {:.0}x{:.0} min {:.2}] {}", l.kind, l.bbox.x0, l.bbox.y0, l.bbox.w(), l.bbox.h(), l.min_conf(), l.text);
+    }
+    0
+}

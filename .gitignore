@@ -1,0 +1,4 @@
+/target
+/shots/*.png
+/shots/sample.*
+*.epub.part
