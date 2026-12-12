@@ -291,12 +291,15 @@ impl App {
         let before = self.pr.detect.clone();
         let preview_count = self.preview.as_ref().map(|(_, _, f)| (f.len(), f.iter().filter(|f| f.ruby).count()));
         let mut do_tighten = false;
+        let mut do_ink_preview = false;
         let mut do_expand = false;
         let mut do_shrink = false;
         let mut do_uniform = false;
         let mut do_infer_ruby = false;
         let mut do_ruby_and_tighten = false;
         let mut do_bulk_all: Option<bool> = None;
+        let mut do_link_ruby = false;
+        let mut do_reread_all = false;
         let mut hovered_action: Option<BulkActionKind> = None;
         {
             let d = &mut self.pr.detect;
@@ -349,6 +352,9 @@ impl App {
                 if bt.clicked() {
                     do_tighten = true;
                 }
+                if ui.small_button("Nearby ink…").on_hover_text("Preview expand-only boxes for the whole page around nearby characters or ink, then Apply or Cancel").clicked() {
+                    do_ink_preview = true;
+                }
                 let bir = ui.small_button("Infer ruby").on_hover_text("Infer furigana (ruby) boxes on this page, tighten them, and link their readings (R)");
                 if bir.hovered() {
                     hovered_action = Some(BulkActionKind::InferRuby);
@@ -382,6 +388,12 @@ impl App {
                 if ui.small_button("Ruby+Tighten all read").on_hover_text("Infer ruby, link readings, and bulk-tighten line boxes across every read page").clicked() {
                     do_bulk_all = Some(true);
                 }
+                if ui.small_button("Link readings all read").on_hover_text("Only link existing furigana text to neighbouring lines across the book: no OCR, detection, classification or tightening").clicked() {
+                    do_link_ruby = true;
+                }
+                if ui.small_button("Re-read all lines").on_hover_text("OCR every existing box in the book again without detection; all box positions and types stay unchanged (Ctrl+Shift+F5)").clicked() {
+                    do_reread_all = true;
+                }
             });
             ui.add_space(4.0);
             ui.heading("Reading");
@@ -405,6 +417,9 @@ impl App {
         if do_tighten {
             self.tighten_page_boxes(&ctx_panel);
         }
+        if do_ink_preview {
+            self.preview_nearby_ink(&ctx_panel, false);
+        }
         if do_expand {
             self.expand_page_boxes(8.0);
         }
@@ -422,6 +437,12 @@ impl App {
         }
         if let Some(with_ruby) = do_bulk_all {
             self.apply_bulk_action_all_pages(&ctx_panel, with_ruby);
+        }
+        if do_link_ruby {
+            self.link_ruby_bulk(true);
+        }
+        if do_reread_all {
+            self.reread_all_lines();
         }
         let mut v = self.pr.info.vertical;
         if ui.checkbox(&mut v, "The book is written vertically (縦書き)").changed() {
@@ -561,6 +582,8 @@ impl App {
         ui.heading("About the book");
         let info = &mut self.pr.info;
         let before = info.clone();
+        let mut copy_metadata = false;
+        let mut css_error = None;
         egui::Grid::new("meta").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
             ui.label("Title");
             ui.add(egui::TextEdit::singleline(&mut info.title).desired_width(205.0));
@@ -577,6 +600,39 @@ impl App {
             ui.label("Publisher");
             ui.add(egui::TextEdit::singleline(&mut info.publisher).desired_width(205.0));
             ui.end_row();
+        });
+        if ui.small_button("Copy details from another project…").on_hover_text("Reuse title, author, publisher, credits, colophon details and custom fields for another volume. Scans, output settings, CSS and the unique book id are not copied.").clicked() {
+            copy_metadata = true;
+        }
+        egui::CollapsingHeader::new(format!("Credits & custom metadata ({})", info.extra_metadata.len())).id_salt("extra-metadata").default_open(true).show(ui, |ui| {
+            ui.label(RichText::new("Cover artist and illustrator are ready to fill in. Add any other Dublin Core field; credits accept a MARC role such as art, ill, edt or trl.").small().color(MUTED));
+            let mut remove = None;
+            for (i, field) in info.extra_metadata.iter_mut().enumerate() {
+                egui::Frame::new().fill(BG2).corner_radius(4.0).inner_margin(egui::Margin::symmetric(5, 3)).show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                        ui.add(egui::TextEdit::singleline(&mut field.name).hint_text("Field name").desired_width(92.0));
+                        ui.add(egui::TextEdit::singleline(&mut field.value).hint_text("Value").desired_width(112.0));
+                        egui::ComboBox::from_id_salt(("metadata-property", i)).width(112.0).selected_text(field.property.label()).show_ui(ui, |ui| {
+                            for property in MetadataProperty::ALL {
+                                ui.selectable_value(&mut field.property, property, property.label());
+                            }
+                        });
+                        if ui.small_button("×").on_hover_text("Remove this field").clicked() {
+                            remove = Some(i);
+                        }
+                        if field.property.takes_role() {
+                            ui.add(egui::TextEdit::singleline(&mut field.role).hint_text("role").desired_width(45.0)).on_hover_text("Standard MARC relator: art = artist, ill = illustrator, edt = editor, trl = translator");
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                info.extra_metadata.remove(i);
+            }
+            if ui.small_button("+ Add a metadata field").clicked() {
+                info.extra_metadata.push(MetadataField::new("New field", MetadataProperty::Contributor, ""));
+            }
         });
         egui::CollapsingHeader::new("Colophon details (奥付)").id_salt("colophon-details").show(ui, |ui| {
             egui::Grid::new("meta2").num_columns(2).spacing([6.0, 4.0]).show(ui, |ui| {
@@ -600,7 +656,7 @@ impl App {
         });
         ui.add_space(3.0);
         ui.checkbox(&mut info.vertical, "Vertical writing, right to left (縦書き)");
-        ui.checkbox(&mut info.auto_tcy, "Upright half-width numbers and !? (縦中横)");
+        ui.checkbox(&mut info.auto_tcy, "Upright short numbers/letters and ? / !? (縦中横)").on_hover_text("Keeps lone question marks upright too; a two-mark pair such as !? shares one character square");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut info.make_titlepage, "Title page").on_hover_text("Made from the title and author, unless a page is marked as the title page");
             ui.checkbox(&mut info.make_toc, "Table of contents (目次)");
@@ -609,6 +665,23 @@ impl App {
         if info.make_caution {
             ui.add(egui::TextEdit::multiline(&mut info.caution_text).desired_rows(2).desired_width(f32::INFINITY));
         }
+        egui::CollapsingHeader::new("Book styling (CSS)").id_salt("book-css").show(ui, |ui| {
+            ui.label(RichText::new("These rules are appended to the EPUB and HTML stylesheet, after the publisher-style defaults. Useful selectors: body, p, .midashi-1, ruby > rt, .p-titlepage, .p-colophon.").small().color(MUTED));
+            ui.add(egui::TextEdit::multiline(&mut info.custom_css).id_salt("custom-book-css").font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("/* Example */\nbody { line-height: 1.8; }\nruby > rt { font-size: 0.45em; }"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("Load a CSS file…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Use a CSS file for this book").add_filter("CSS", &["css"]).pick_file() {
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => info.custom_css = text,
+                            Err(e) => css_error = Some(format!("Could not read {}: {e}", path.display())),
+                        }
+                    }
+                }
+                if ui.small_button("Clear custom CSS").clicked() {
+                    info.custom_css.clear();
+                }
+            });
+        });
         ui.add_space(3.0);
         ui.label(RichText::new("Output").strong());
         ui.checkbox(&mut info.indent_paragraphs, "Indent paragraphs that are indented on the page")
@@ -630,19 +703,30 @@ impl App {
             ui.selectable_value(&mut info.para_spacing, ParaSpacing::Line, "empty line");
         });
         ui.add(egui::Slider::new(&mut info.line_height, 1.3..=2.2).text("line spacing"));
-        ui.checkbox(&mut info.tidy_text, "Tidy punctuation (……, ──, stray spaces)").on_hover_text("Fixes what the reader often gets wrong: ・・・ → ……, ーー → ──, spaces between Japanese characters, half-width brackets. Your text in the project is not changed.");
+        ui.checkbox(&mut info.tidy_text, "Tidy OCR punctuation and stray spaces").on_hover_text("Fixes lookalikes such as ・・・ and ーー, spaces between Japanese characters and half-width brackets. Existing … and ─ characters keep their exact count. Your text in the project is not changed.");
         ui.checkbox(&mut info.split_spoken, "Each spoken line (「…」) is its own paragraph").on_hover_text("Cuts paragraphs where 」 is followed by 「, where a sentence ends right before 「, and starts a new paragraph after a column ending with 」 unless the next one carries on (「…」と言った)");
         ui.checkbox(&mut info.keep_placement, "Keep lines placed lower (signatures, dates)").on_hover_text("A line set at the bottom becomes right-aligned (地付き); a line set several characters down keeps its indent");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut info.keep_ruby, "Keep ruby (furigana)");
             ui.checkbox(&mut info.keep_emphasis, "Keep emphasis (傍点)");
         });
-        ui.add(egui::Slider::new(&mut info.image_quality, 50..=100).text("picture quality"));
-        ui.add(egui::Slider::new(&mut info.image_max, 1200..=4000).step_by(100.0).suffix(" px").text("largest picture side"));
+        ui.checkbox(&mut info.jxl_images, "JPEG XL pictures").on_hover_text("Scans that are JPEG (JPEG files, and PDF pages made of one JPEG, even split or cropped) are repacked into JPEG XL without losing anything and about 20% smaller; other pictures are encoded from their pixels. Needs libjxl's cjxl. Note: JPEG XL is not one of the EPUB standard picture formats, so some reading apps can't show it.");
+        if info.jxl_images {
+            ui.label(RichText::new("⚠ JPEG XL isn't an EPUB standard picture format: check your reading app shows it.").small().color(WARN));
+        }
+        ui.checkbox(&mut info.lossless_images, if info.jxl_images { "Lossless (for pictures that aren't JPEG)" } else { "Lossless pictures (PNG)" }).on_hover_text("Every pixel kept as scanned. Files are much larger than JPEG; best for line art and scans you won't re-compress.");
+        ui.add_enabled(!info.lossless_images, egui::Slider::new(&mut info.image_quality, 50..=100).text("picture quality (JPEG)"));
+        ui.add(egui::Slider::new(&mut info.image_max, 1200..=8000).step_by(100.0).suffix(" px").text("largest picture side")).on_hover_text("Bigger pictures are scaled down to this; set it above the scan's size to keep the scan's full size");
         ui.label("Note for the colophon (奥付)");
         ui.add(egui::TextEdit::multiline(&mut info.colophon_note).desired_rows(1).desired_width(f32::INFINITY));
         if *info != before {
             self.changed();
+        }
+        if copy_metadata {
+            self.copy_metadata_from_project();
+        }
+        if let Some(error) = css_error {
+            self.warn(error);
         }
         ui.add_space(4.0);
         ui.separator();

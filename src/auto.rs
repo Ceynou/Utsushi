@@ -121,12 +121,15 @@ pub fn guess_roles(pr: &mut Project) -> usize {
     for (i, g) in guesses.iter().enumerate() {
         let g = *g;
         let p = &mut pr.pages[i];
-        if p.role_by_person {
+        // only pages still plain text, or typed by an earlier guess: a type set any other way
+        // (by the person, or before guessing existed) stays
+        if p.role_by_person || (p.role != PageRole::Text && !p.role_guessed) {
             continue;
         }
         if let Some(g) = g {
             if p.role != g {
                 p.role = g;
+                p.role_guessed = true;
                 changed += 1;
             }
         }
@@ -215,6 +218,17 @@ fn norm(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace() && !matches!(c, '・' | '…' | '─' | '―' | '-' | '－')).collect()
 }
 
+/// 「さがら総　書き下ろし小説」「山田花子 著」「文・絵　山田」: credits set beside a title.
+pub fn is_byline(s: &str) -> bool {
+    let t = s.trim_matches(['　', ' ']);
+    let n = t.chars().count();
+    if n == 0 || n > 28 || t.ends_with('。') || t.starts_with(['「', '『']) {
+        return false;
+    }
+    ["書き下ろし", "描き下ろし", "書下ろし", "原作", "作画", "イラスト／", "イラスト・", "訳者", "翻訳"].iter().any(|w| t.contains(w))
+        || (n <= 16 && (t.ends_with('著') || t.ends_with("訳") || t.ends_with("作") || t.ends_with("編")) && t.contains(['　', ' ']))
+}
+
 /// Section numbers and chapter-like titles: 「第三章」「プロローグ」「１」…
 fn looks_like_title(s: &str) -> Option<u8> {
     let t = s.trim_matches(['　', ' ']);
@@ -292,6 +306,12 @@ pub fn mark_page(page: &mut Page, toc: &[String], others: &[&Page]) -> usize {
                 continue;
             }
         }
+        // the author's name and the kind of work beside a title
+        if is_byline(&plain) {
+            l.kind = LineKind::Byline;
+            changed += 1;
+            continue;
+        }
         // chapter and section titles
         let n = norm(&plain);
         let in_toc = !n.is_empty() && toc_n.iter().any(|t| *t == n || (n.chars().count() >= 4 && t.starts_with(&n)) || (t.chars().count() >= 4 && n.starts_with(t.as_str())));
@@ -345,7 +365,8 @@ fn katakana(c: char) -> bool {
 
 /// Fix what the reader commonly gets wrong in Japanese text, keeping ruby and emphasis:
 /// stray spaces between Japanese characters, 「・・・」 or 「...」 for 「……」, dashes read as
-/// 「ーー」 or 「--」, odd-length ellipses and dashes, half-width brackets and quotes.
+/// 「ーー」 or 「--」, half-width brackets and quotes. Existing … and ─ characters keep
+/// their count: tidying must never add another punctuation mark just to make a pair.
 pub fn tidy(text: &str) -> String {
     let an = Annotated::parse(text);
     let c = &an.chars;
@@ -383,12 +404,17 @@ pub fn tidy(text: &str) -> String {
                 j += 1;
             }
             if dots >= 3 || c[i] == '…' {
-                let pairs = dots.div_ceil(6).max(1);
                 for k in i..j {
                     map[k] = out.len();
                 }
-                for _ in 0..pairs * 2 {
-                    out.push('…');
+                if c[i..j].iter().all(|&x| x == '…') {
+                    // One OCR ellipsis is one character in the corrected transcript. Do not
+                    // silently turn … into …… (or ……… into …………) during export.
+                    out.extend(std::iter::repeat_n('…', j - i));
+                } else {
+                    // Lookalikes such as ・・・ or ... still become Japanese ellipses.
+                    let pairs = dots.div_ceil(6).max(1);
+                    out.extend(std::iter::repeat_n('…', pairs * 2));
                 }
                 i = j;
                 continue;
@@ -409,12 +435,36 @@ pub fn tidy(text: &str) -> String {
                 for k in i..j {
                     map[k] = out.len();
                 }
-                for _ in 0..len.div_ceil(2) * 2 {
-                    out.push('─');
-                }
+                // Normalize the dash shape without rounding an odd run up to an even one.
+                out.extend(std::iter::repeat_n('─', len));
                 i = j;
                 continue;
             }
+        }
+        // !? as one pair, half-width, so the book sets it upright in one square (縦中横)
+        let bang = |x: char| matches!(x, '!' | '?' | '！' | '？');
+        let half = |x: char| match x {
+            '！' => '!',
+            '？' => '?',
+            o => o,
+        };
+        let combined = match ch {
+            '⁉' => Some("!?"),
+            '⁈' => Some("?!"),
+            '‼' => Some("!!"),
+            _ => None,
+        };
+        if let Some(pair) = combined {
+            out.extend(pair.chars());
+            i += 1;
+            continue;
+        }
+        if bang(ch) && i + 1 < n && bang(c[i + 1]) && !(i + 2 < n && bang(c[i + 2])) && !(i > 0 && bang(c[i - 1])) {
+            map[i + 1] = out.len() + 1;
+            out.push(half(ch));
+            out.push(half(c[i + 1]));
+            i += 2;
+            continue;
         }
         let fixed = match ch {
             '(' if i + 1 < n && is_cjk(c[i + 1]) => '（',
@@ -575,14 +625,22 @@ mod tests {
     fn tidies_punctuation() {
         assert_eq!(tidy("そうか・・・"), "そうか……");
         assert_eq!(tidy("待って..."), "待って……");
-        assert_eq!(tidy("それは…"), "それは……");
+        assert_eq!(tidy("それは…"), "それは…");
+        assert_eq!(tidy("それは……"), "それは……");
+        assert_eq!(tidy("それは………"), "それは………");
         assert_eq!(tidy("あの ひと"), "あのひと");
         assert_eq!(tidy("ーーそうだ"), "──そうだ");
         assert_eq!(tidy("コーヒー"), "コーヒー");
         assert_eq!(tidy("一つ"), "一つ");
         assert_eq!(tidy("彼は――走った"), "彼は──走った");
+        assert_eq!(tidy("彼は─走った"), "彼は─走った");
+        assert_eq!(tidy("彼は───走った"), "彼は───走った");
+        assert_eq!(tidy("彼は-----走った"), "彼は─────走った");
         assert_eq!(tidy("本当!?"), "本当!?");
         assert_eq!(tidy("本当!"), "本当！");
+        assert_eq!(tidy("本当！？"), "本当!?");
+        assert_eq!(tidy("本当⁉"), "本当!?");
+        assert_eq!(tidy("えっ!？"), "えっ!?");
         assert_eq!(tidy("｜漢字《かんじ》・・・"), "｜漢字《かんじ》……");
         assert_eq!(tidy("　台詞"), "　台詞");
     }
@@ -595,6 +653,9 @@ mod tests {
         assert_eq!(looks_like_title("プロローグ"), Some(1));
         assert_eq!(looks_like_title("第一に言っておくが、これは嘘だ。"), None);
         assert_eq!(folio_number("１２３"), Some("123".into()));
+        assert!(is_byline("さがら総　書き下ろし小説"));
+        assert!(is_byline("山田花子 著"));
+        assert!(!is_byline("彼は書き下ろしの原稿を読んだ。"));
         assert_eq!(folio_number("- 12 -"), Some("12".into()));
         assert_eq!(folio_number("雨"), None);
     }

@@ -267,7 +267,7 @@ pub fn build(pr: &Project) -> Book {
                 book.ads.push(pi);
                 continue;
             }
-            PageRole::Illustration => {
+            PageRole::Illustration | PageRole::Comic => {
                 flush(&mut book, &mut para);
                 book.chapters.last_mut().unwrap().blocks.push(Block::Image { page: pi });
                 prev_short = true;
@@ -305,9 +305,28 @@ pub fn build(pr: &Project) -> Book {
         }
         let vertical = pr.page_vertical(page);
         let places = line_layout(page, vertical);
-        for l in page.lines.iter().filter(|l| l.kind.in_book()) {
+        // an author / credit line goes under the page's chapter title, wherever it sits
+        let heading_at = page.lines.iter().filter(|l| l.kind.in_book()).position(|l| l.kind == LineKind::Heading);
+        let mut pending: Vec<String> = vec![];
+        for (k, l) in page.lines.iter().filter(|l| l.kind.in_book()).enumerate() {
             let text = clean(l.text.trim_end());
+            if l.kind != LineKind::Heading && !pending.is_empty() {
+                for t in pending.drain(..) {
+                    book.chapters.last_mut().unwrap().blocks.push(Block::Placed { text: t, page: pi, indent: 0, end: true });
+                }
+            }
             match l.kind {
+                LineKind::Byline => {
+                    flush(&mut book, &mut para);
+                    let t = text.trim_matches(['　', ' ']).to_string();
+                    if heading_at.is_some_and(|h| h > k) {
+                        pending.push(t);
+                    } else {
+                        book.chapters.last_mut().unwrap().blocks.push(Block::Placed { text: t, page: pi, indent: 0, end: true });
+                    }
+                    prev_short = true;
+                    continue;
+                }
                 LineKind::Heading => {
                     flush(&mut book, &mut para);
                     let title = plain_text(&text).replace('　', " ").trim().to_string();
@@ -384,6 +403,9 @@ pub fn build(pr: &Project) -> Book {
                     prev_short = short;
                 }
             }
+        }
+        for t in pending.drain(..) {
+            book.chapters.last_mut().unwrap().blocks.push(Block::Placed { text: t, page: pi, indent: 0, end: true });
         }
     }
     flush(&mut book, &mut para);

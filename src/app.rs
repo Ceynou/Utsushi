@@ -38,6 +38,8 @@ pub struct AppSettings {
     pub grid_chars: bool,
     /// Read a box again after its size was changed.
     pub reread_after_resize: bool,
+    /// Replace automatic and hand-entered ruby when boxes are read again.
+    pub reread_replace_all_ruby: bool,
     /// Font files ("path|index"); empty = automatic.
     pub ui_font: String,
     pub book_font: String,
@@ -59,6 +61,7 @@ impl Default for AppSettings {
             closeup: 30.0,
             grid_chars: true,
             reread_after_resize: true,
+            reread_replace_all_ruby: false,
             ui_font: String::new(),
             book_font: String::new(),
             dicts: vec![],
@@ -96,6 +99,16 @@ pub enum Mode {
 pub enum Drag {
     None,
     NewBox { x: f32, y: f32 },
+    /// A rectangle that picks every box whose centre is inside it.
+    Select { x: f32, y: f32 },
+    /// A stroke across text boxes giving their reading order.
+    OrderPath,
+    /// The part of the page kept as its picture.
+    Crop { x: f32, y: f32 },
+    /// Changing the crop: a corner, an edge, or the whole of it moved.
+    CropCorner { corner: u8 },
+    CropEdge { edge: u8 },
+    CropMove { dx: f32, dy: f32 },
     Move { id: u64, dx: f32, dy: f32 },
     Resize { id: u64, corner: u8 },
     Edge { id: u64, edge: u8 },
@@ -138,6 +151,8 @@ pub struct BulkActionReport {
     pub page_id: u64,
     pub kind: BulkActionKind,
     pub preview_only: bool,
+    /// A two-step, button-only expansion to include nearby characters or ink.
+    pub nearby_ink: bool,
     pub outcomes: Vec<crate::layout::TightenOutcome>,
     pub ruby_links: Vec<crate::ocr::RubyLinkDetail>,
     pub newly_inferred_ruby: usize,
@@ -154,6 +169,13 @@ pub struct BulkActionReport {
 impl BulkActionReport {
     pub fn summary_title(&self) -> String {
         let prefix = if self.preview_only { "Preview — " } else { "✓ " };
+        if self.nearby_ink {
+            return if self.preview_only {
+                format!("{prefix}Nearby-ink boxing: {} box(es) would grow · nothing changed yet", self.outcomes.len())
+            } else {
+                format!("{prefix}Nearby-ink boxing: {} box(es) expanded · text unchanged", self.outcomes.len())
+            };
+        }
         match self.kind {
             BulkActionKind::TightenSingle(_) => {
                 if self.shrunk_count > 0 {
@@ -204,6 +226,32 @@ impl BulkActionReport {
             .collect();
         pairs.join("  ·  ")
     }
+}
+
+/// Turn clipped-character / nearby-ink measurements into expand-only box previews.
+/// The current box is always included, so this action can never tighten or move text.
+pub fn nearby_ink_previews(lines: &[Line], outcomes: &[crate::layout::TightenOutcome]) -> Vec<crate::layout::TightenOutcome> {
+    outcomes
+        .iter()
+        .filter(|o| o.could_expand)
+        .filter_map(|o| {
+            let before = lines.iter().find(|l| l.id == o.line_id)?.bbox;
+            let after = before.union(&o.expanded);
+            let grows = before.x0 - after.x0 > 0.4 || before.y0 - after.y0 > 0.4 || after.x1 - before.x1 > 0.4 || after.y1 - before.y1 > 0.4;
+            if !grows {
+                return None;
+            }
+            Some(crate::layout::TightenOutcome {
+                before,
+                after,
+                expanded: after,
+                shrank: false,
+                shrank_past_ruby: false,
+                could_expand: true,
+                ..*o
+            })
+        })
+        .collect()
 }
 
 pub struct App {
@@ -282,6 +330,14 @@ pub struct App {
     pub alt_pick: Option<(u64, usize)>,
     /// Show only lines below the confidence limit.
     pub low_only: bool,
+    /// Boxes picked together (Ctrl+click, Shift+drag).
+    pub multi: Vec<u64>,
+    /// The order tool is on: the next box clicked gets this place in the reading order.
+    pub order_tool: Option<usize>,
+    /// The stroke being drawn with the order tool (page pixels).
+    pub order_path: Vec<(f32, f32)>,
+    /// The crop tool is on: dragging sets the part of the page kept as its picture.
+    pub crop_tool: bool,
 }
 
 impl App {
@@ -360,6 +416,10 @@ impl App {
             unsure: None,
             alt_pick: None,
             low_only: false,
+            multi: vec![],
+            order_tool: None,
+            order_path: vec![],
+            crop_tool: false,
         };
         app.load_dicts();
         let view_env = std::env::var("UTSUSHI_VIEW");
@@ -480,6 +540,8 @@ impl App {
             self.edit_sel = None;
             self.bulk_report = None;
             self.hover_report = None;
+            self.multi.clear();
+            self.order_tool = None;
         }
     }
 
@@ -503,6 +565,7 @@ impl App {
             model_dir: self.settings.model_dir.clone(),
             charspot_dir: self.settings.charspot_dir.clone(),
             pdf_dpi: self.settings.pdf_dpi,
+            replace_all_ruby: self.settings.reread_replace_all_ruby,
         }
     }
 
@@ -513,6 +576,7 @@ impl App {
         let page = self.page()?;
         let page_id = page.id;
         let mut lines = page.lines.clone();
+        let manual = page.manual_order;
         let em = crate::views::page_em(page);
         let (ratio, not_top, pad, auto_attach, vb, prompt_to_expand) = (
             self.pr.detect.ruby_ratio,
@@ -582,7 +646,9 @@ impl App {
                 let (placed, links) = crate::ocr::attach_ruby_with_details(&mut lines, &prev_ruby, auto_attach);
                 linked_readings = placed;
                 ruby_links = links;
-                crate::ocr::reading_order(&mut lines, vb);
+                if !manual {
+                    crate::ocr::reading_order(&mut lines, vb);
+                }
             }
             BulkActionKind::InferRubyAndTighten => {
                 newly_inferred_ruby = crate::ocr::classify_ruby(&mut lines, ratio, not_top);
@@ -591,7 +657,9 @@ impl App {
                 let (placed, links) = crate::ocr::attach_ruby_with_details(&mut lines, &prev_ruby, auto_attach);
                 linked_readings = placed;
                 ruby_links = links;
-                crate::ocr::reading_order(&mut lines, vb);
+                if !manual {
+                    crate::ocr::reading_order(&mut lines, vb);
+                }
             }
         }
 
@@ -605,6 +673,7 @@ impl App {
             page_id,
             kind,
             preview_only,
+            nearby_ink: false,
             outcomes,
             ruby_links,
             newly_inferred_ruby,
@@ -714,35 +783,107 @@ impl App {
         self.changed();
     }
 
-    /// When the user confirms expanding clipped edges in the tighten prompt, expand only the
-    /// boxes whose characters/ink extended outside their box (still respecting ruby boundaries).
-    pub fn expand_clipped_in_report(&mut self) {
-        let Some(rep) = self.bulk_report.as_mut() else { return };
-        let pid = rep.page_id;
-        let to_expand: Vec<(u64, BBox)> = rep.outcomes.iter().filter(|o| o.could_expand).map(|o| (o.line_id, o.expanded)).collect();
-        if to_expand.is_empty() {
-            rep.prompt_expand_open = false;
+    /// Stage an expand-only nearby-ink report. Nothing in the project changes until the person
+    /// presses Apply in the preview banner.
+    fn stage_nearby_ink_report(&mut self, mut rep: BulkActionReport) {
+        let Some(page) = self.page() else { return };
+        rep.outcomes = nearby_ink_previews(&page.lines, &rep.outcomes);
+        if rep.outcomes.is_empty() {
+            self.notify("No nearby characters or ink extend outside the current box edges.");
             return;
         }
-        for o in rep.outcomes.iter_mut() {
-            if o.could_expand {
-                o.after = o.expanded;
-                o.could_expand = false;
-            }
-        }
-        rep.expandable_count = 0;
+        rep.preview_only = true;
+        rep.nearby_ink = true;
+        rep.expandable_count = rep.outcomes.len();
+        rep.shrunk_count = 0;
+        rep.unchanged_count = 0;
+        rep.past_ruby_count = 0;
+        rep.linked_readings = 0;
+        rep.newly_inferred_ruby = 0;
+        rep.total_ruby = 0;
+        rep.ruby_links.clear();
         rep.prompt_expand_open = false;
+        rep.show_overlay = true;
+        self.bulk_report = Some(rep);
+        self.hover_report = None;
+    }
+
+    /// Button-only nearby-ink boxing: measure the selected box (or the whole page) and show
+    /// proposed expand-only boxes on the scan. No OCR and no project edit happens here.
+    pub fn preview_nearby_ink(&mut self, ctx: &egui::Context, selected_only: bool) {
+        let kind = if selected_only {
+            let Some(id) = self.sel else {
+                self.notify("Pick a line box first, or use Nearby ink for the whole page.");
+                return;
+            };
+            BulkActionKind::TightenSingle(id)
+        } else {
+            BulkActionKind::TightenPage
+        };
+        let Some((_, rep)) = self.compute_bulk_action(ctx, kind, true) else { return };
+        self.stage_nearby_ink_report(rep);
+        self.mode = Mode::Page;
+    }
+
+    /// From a tightening report, turn its clipped-edge suggestions into the same explicit
+    /// nearby-ink preview instead of applying them immediately.
+    pub fn preview_clipped_in_report(&mut self) {
+        let Some(rep) = self.bulk_report.clone() else { return };
+        self.stage_nearby_ink_report(rep);
+    }
+
+    /// Apply the visible nearby-ink preview. A box moved after the preview is left alone.
+    pub fn apply_nearby_ink_preview(&mut self) {
+        let Some(mut rep) = self.bulk_report.clone().filter(|r| r.nearby_ink && r.preview_only) else { return };
+        let pid = rep.page_id;
+        let changes: Vec<(u64, BBox)> = self
+            .pr
+            .pages
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| {
+                rep.outcomes
+                    .iter()
+                    .filter_map(|o| {
+                        let l = p.lines.iter().find(|l| l.id == o.line_id)?;
+                        (l.bbox == o.before).then_some((o.line_id, o.after))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let skipped = rep.outcomes.len().saturating_sub(changes.len());
+        if changes.is_empty() {
+            self.notify("The preview is stale because every box changed. Make a new nearby-ink preview.");
+            return;
+        }
+
+        self.snapshot();
         if let Some(p) = self.pr.pages.iter_mut().find(|p| p.id == pid) {
-            for (lid, eb) in &to_expand {
+            for (lid, after) in &changes {
                 if let Some(l) = p.lines.iter_mut().find(|l| l.id == *lid) {
-                    l.bbox = *eb;
+                    l.bbox = *after;
                     crate::layout::refresh_char_positions(l);
                 }
             }
         }
+        rep.outcomes.retain(|o| changes.iter().any(|(id, _)| *id == o.line_id));
+        for o in &mut rep.outcomes {
+            o.could_expand = false;
+        }
+        rep.preview_only = false;
+        rep.expandable_count = 0;
+        rep.prompt_expand_open = false;
+        let msg = rep.summary_title();
+        self.log.push(msg);
+        self.bulk_report = Some(rep);
+        self.hover_report = None;
         self.crops.clear();
         self.changed();
-        self.notify(format!("Expanded {} box(es) to fit clipped characters/ink", to_expand.len()));
+        self.notify(if skipped > 0 {
+            format!("Applied nearby-ink boxing to {} box(es); {skipped} stale preview(s) skipped. Text was not read again.", changes.len())
+        } else {
+            format!("Applied nearby-ink boxing to {} box(es). Text was not read again.", changes.len())
+        });
     }
 
     /// Run bulk tightening (and optionally ruby inference) across every read page in the book.
@@ -798,7 +939,9 @@ impl App {
                     total_linked += placed;
                 }
                 let pv = self.pr.detect.scan_dir.forced().or_else(|| lines_vertical(&p.lines)).unwrap_or(vb);
-                crate::ocr::reading_order(&mut p.lines, pv);
+                if !p.manual_order {
+                    crate::ocr::reading_order(&mut p.lines, pv);
+                }
             }
             pages_done += 1;
         }
@@ -923,7 +1066,75 @@ impl App {
         self.notify(format!("Reading {n} page(s)…"));
     }
 
+    /// Read every existing line on the current page again, keeping every box exactly where it is.
+    pub fn reread_page_lines(&mut self) {
+        let ids: Vec<u64> = self.page().map(|p| p.lines.iter().map(|l| l.id).collect()).unwrap_or_default();
+        if ids.is_empty() {
+            self.warn("There are no line boxes to read again. Draw or detect some first.");
+            return;
+        }
+        self.reread_lines(&ids);
+        self.notify(format!("Re-reading {} line(s) without detection; boxes stay unchanged.", ids.len()));
+    }
+
+    /// Read all existing boxes in the book again. No detection, tightening, zone classification
+    /// or re-ordering is done: only the text and character measurements inside the boxes change.
+    pub fn reread_all_lines(&mut self) {
+        let jobs: Vec<Job> = self.pr.pages.iter().enumerate()
+            .filter(|(_, p)| p.role.is_read() && !p.lines.is_empty())
+            .map(|(i, p)| Job { page_index: i, page_id: p.id, source: p.source.clone(), keep_boxes: Some(p.lines.clone()) })
+            .collect();
+        if jobs.is_empty() {
+            self.warn("No existing line boxes to read again. Read or draw some pages first.");
+            return;
+        }
+        let lines: usize = jobs.iter().map(|j| j.keep_boxes.as_ref().map_or(0, Vec::len)).sum();
+        let pages = jobs.len();
+        for job in &jobs {
+            if let Some(p) = self.pr.pages.iter().find(|p| p.id == job.page_id) {
+                self.undo.push((p.id, p.lines.clone()));
+            }
+        }
+        while self.undo.len() > 80 {
+            self.undo.remove(0);
+        }
+        let mut cfg = self.config();
+        cfg.settings.auto_ruby = false;
+        self.worker.submit(jobs, cfg);
+        self.notify(format!("Re-reading {lines} line(s) on {pages} page(s) without detection; every box stays unchanged."));
+    }
+
+    /// Link all recognised furigana boxes to their neighbouring lines, on this page or throughout
+    /// the book. This only edits ruby notation: it never runs detection, OCR or box tightening.
+    pub fn link_ruby_bulk(&mut self, whole_book: bool) {
+        let mut placed = 0;
+        let mut changed_pages = 0;
+        if whole_book {
+            for p in &mut self.pr.pages {
+                if p.status == PageStatus::New {
+                    continue;
+                }
+                let n = crate::ocr::attach_ruby(&mut p.lines);
+                placed += n;
+                changed_pages += usize::from(n > 0);
+            }
+        } else {
+            self.snapshot();
+            if let Some(p) = self.page_mut() {
+                placed = crate::ocr::attach_ruby(&mut p.lines);
+                changed_pages = usize::from(placed > 0);
+            }
+        }
+        if placed > 0 {
+            self.changed();
+            self.notify(format!("Linked {placed} ruby reading(s) on {changed_pages} page(s); no detection or OCR run."));
+        } else {
+            self.notify("No unlinked ruby readings could be placed. Check that each furigana box has text and sits beside a line with kanji.");
+        }
+    }
+
     pub fn reread_lines(&mut self, ids: &[u64]) {
+        self.snapshot();
         let Some(p) = self.page() else { return };
         let lines: Vec<Line> = p.lines.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
         if lines.is_empty() {
@@ -939,7 +1150,7 @@ impl App {
         while let Ok(m) = self.worker.rx.try_recv() {
             match m {
                 Msg::Status(s) => self.worker.status = s,
-                Msg::PageDone { page_id, mut lines, size, note, stats } => {
+                Msg::PageDone { page_id, mut lines, size, note, stats, replace_all_ruby } => {
                     if let Some(p) = self.pr.pages.iter_mut().find(|p| p.id == page_id) {
                         p.stats = Some(stats);
                     }
@@ -951,23 +1162,42 @@ impl App {
                     let Some(pi) = self.pr.pages.iter().position(|p| p.id == page_id) else { continue };
                     let merging = lines.iter().all(|l| l.id != 0) && !lines.is_empty();
                     if merging {
-                        // re-read boxes: replace their text only
-                        let auto_ruby = self.pr.detect.auto_ruby;
+                        // Re-read boxes: change only their text and character measurements.
+                        if self.pr.pages[pi].size.is_some_and(|old| old != size) {
+                            self.warn("This scan's pixel size changed, so its old boxes were not re-read. Use Read this page to detect the boxes again.");
+                            continue;
+                        }
                         let page = &mut self.pr.pages[pi];
-                        let mut any_ruby = false;
+                        // Refresh automatic ruby by default, or every ruby group when the person
+                        // chose full replacement. Fresh furigana is linked again after the merge.
+                        crate::ocr::detach_ruby_for_reread(&mut page.lines, replace_all_ruby);
+                        let mut moved = 0;
                         for nl in lines {
                             if let Some(l) = page.lines.iter_mut().find(|l| l.id == nl.id) {
-                                l.text = nl.text;
+                                // A result belongs to the box snapshot sent to the worker. Never put
+                                // it into a box the person moved or retyped while OCR was running.
+                                if l.kind == LineKind::Ignore || l.bbox != nl.bbox || l.vertical != nl.vertical || l.kind != nl.kind {
+                                    moved += usize::from(l.kind != LineKind::Ignore);
+                                    continue;
+                                }
+                                let same_base = l.plain() == plain_text(&nl.text);
+                                if !same_base {
+                                    l.text = nl.text;
+                                    l.ruby_ok.clear();
+                                }
+                                // If the visible base text is unchanged, keep the ruby selected
+                                // above and hand-edited emphasis while accepting fresh measurements.
                                 l.ocr_text = nl.ocr_text;
                                 l.chars = nl.chars;
                                 l.verified = false;
-                                if l.kind == LineKind::Ruby {
-                                    any_ruby = true;
-                                }
                             }
                         }
-                        if auto_ruby && any_ruby {
-                            crate::ocr::attach_ruby(&mut page.lines);
+                        // Re-link from the current furigana boxes and the fresh character boxes,
+                        // including after a body-only re-read where no ruby box was in the job.
+                        crate::ocr::attach_ruby(&mut page.lines);
+                        page.status = PageStatus::Read;
+                        if moved > 0 {
+                            self.warn(format!("{moved} OCR result(s) were left out because you moved or changed their box while reading."));
                         }
                     } else {
                         if pi == self.cur {
@@ -978,6 +1208,7 @@ impl App {
                         }
                         let page = &mut self.pr.pages[pi];
                         page.lines = lines;
+                        page.manual_order = false;
                         page.size = Some(size);
                         page.status = PageStatus::Read;
                         if let Some(n) = page.lines.iter().find(|l| l.kind == LineKind::PageNumber) {
@@ -1004,10 +1235,10 @@ impl App {
                     let name = self.pr.pages.iter().find(|p| p.id == page_id).map(|p| p.source.describe()).unwrap_or_default();
                     self.warn(format!("{name}: {error}"));
                 }
-                Msg::Finished { cancelled, pages, skipped } => {
+                Msg::Finished { cancelled, pages, skipped, kept_boxes } => {
                     self.worker.queued = self.worker.queued.saturating_sub(skipped);
                     self.worker.done += skipped;
-                    if self.pr.detect.auto_roles && pages > 1 {
+                    if !kept_boxes && self.pr.detect.auto_roles && pages > 1 {
                         let n = crate::auto::guess_roles(&mut self.pr);
                         if n > 0 {
                             self.log.push(format!("{n} page type(s) guessed after reading"));
@@ -1199,6 +1430,7 @@ impl App {
         }
         if let Some(first) = pr.pages.first_mut() {
             first.role = PageRole::Cover;
+            first.role_guessed = true;
         }
         let n = pr.pages.len();
         let auto = pr.detect.auto_roles;
@@ -1246,11 +1478,17 @@ impl App {
 
     pub fn open_project(&mut self, p: PathBuf) {
         match Project::load(&p) {
-            Ok(pr) => {
+            Ok(mut pr) => {
+                // pages sorted by an older, wrong rule get today's order (never one set by hand)
+                let fixed = pr.resort_auto_pages();
                 self.pr = pr;
                 self.path = Some(p.clone());
                 self.reset_view();
-                self.dirty = false;
+                self.dirty = fixed > 0;
+                if fixed > 0 {
+                    self.last_change = Instant::now();
+                    self.log.push(format!("Reading order sorted again on {fixed} page(s)"));
+                }
                 self.remember(p);
                 self.mode = Mode::Page;
                 if let Some(i) = self.pr.pages.iter().position(|p| p.status != PageStatus::Checked && p.role.has_text()) {
@@ -1258,6 +1496,20 @@ impl App {
                 }
             }
             Err(e) => self.warn(format!("Could not open {}: {e}", p.display())),
+        }
+    }
+
+    /// Choose another saved project and reuse its bibliographic details for a series.
+    /// The scans, recognised lines, layout choices, CSS and unique EPUB identifier are untouched.
+    pub fn copy_metadata_from_project(&mut self) {
+        let Some(path) = rfd::FileDialog::new().set_title("Copy book details from another project").add_filter("Utsushi project", &["json"]).pick_file() else { return };
+        match Project::load(&path) {
+            Ok(other) => {
+                self.pr.info.copy_metadata_from(&other.info);
+                self.changed();
+                self.notify(format!("Book details copied from {} (scans, styling and unique id kept).", path.display()));
+            }
+            Err(e) => self.warn(format!("Could not copy book details: {e}")),
         }
     }
 
@@ -1340,7 +1592,7 @@ impl App {
         self.exporting = true;
         *state.lock().unwrap() = Some((false, "Starting the export…".into()));
         std::thread::spawn(move || {
-            let load = |i: usize| -> anyhow::Result<RgbImage> { crate::sources::load_page(&pr.pages[i].source, dpi) };
+            let load = |i: usize| -> anyhow::Result<RgbImage> { crate::sources::load_picture(&pr.pages[i], dpi) };
             let st = state.clone();
             let progress = move |s: String| {
                 *st.lock().unwrap() = Some((false, s));
@@ -1349,7 +1601,10 @@ impl App {
             *state.lock().unwrap() = Some((
                 true,
                 match r {
-                    Ok(w) => format!("EPUB written: {} ({} chapters, {} pictures, {:.1} MB)", out.display(), w.chapters, w.pictures, w.bytes as f64 / 1e6),
+                    Ok(w) => {
+                        let jxl = if w.jxl_transcoded > 0 { format!(", {} repacked from their JPEG without loss", w.jxl_transcoded) } else { String::new() };
+                        format!("EPUB written: {} ({} chapters, {} pictures{jxl}, {:.1} MB)", out.display(), w.chapters, w.pictures, w.bytes as f64 / 1e6)
+                    }
                     Err(e) => format!("⚠ Export failed: {e:#}"),
                 },
             ));
@@ -1472,6 +1727,14 @@ impl App {
                     ui.close();
                     self.split_ruby_auto(true);
                 }
+                if ui.button("Link all ruby readings to their lines").on_hover_text("Bulk-link every recognised furigana box in the book. No OCR, detection or tightening; existing ruby is kept.").clicked() {
+                    ui.close();
+                    self.link_ruby_bulk(true);
+                }
+                if ui.button("Re-read all lines (keep every box)").on_hover_text("OCR every existing line in the book again without running detection (Ctrl+Shift+F5)").clicked() {
+                    ui.close();
+                    self.reread_all_lines();
+                }
                 if ui.button("Find page numbers, headers and chapter titles").on_hover_text("On every read page; lines you typed yourself as another kind are only changed if they are body text").clicked() {
                     ui.close();
                     self.mark_book_auto();
@@ -1512,10 +1775,29 @@ impl App {
                 if ui.button("▶ Read this page").on_hover_text("Find the lines and read them (replaces this page's lines)").clicked() {
                     self.read_pages(vec![self.cur]);
                 }
-                if ui.button("▶▶ Read unread pages").clicked() {
-                    let idx: Vec<usize> = (0..self.pr.pages.len()).filter(|&i| self.pr.pages[i].status == PageStatus::New).collect();
-                    self.read_pages(idx);
-                }
+                ui.menu_button("▶▶ Read pages ▾", |ui| {
+                    if ui.checkbox(&mut self.settings.reread_replace_all_ruby, "Replace ALL ruby when re-reading")
+                        .on_hover_text("Discard automatic and hand-entered ruby, then link every furigana box again. Manual readings that are not found again are removed. Undo brings them back.")
+                        .changed()
+                    {
+                        self.settings.save();
+                    }
+                    ui.separator();
+                    if ui.button("Read every unread page (Shift+F5)").on_hover_text("Find and read lines only on pages not read yet").clicked() {
+                        ui.close();
+                        let idx: Vec<usize> = (0..self.pr.pages.len()).filter(|&i| self.pr.pages[i].status == PageStatus::New).collect();
+                        self.read_pages(idx);
+                    }
+                    ui.separator();
+                    if ui.button("Re-read this page's lines (keep boxes)").on_hover_text("OCR every existing line again without detection, tightening or re-ordering (Ctrl+F5)").clicked() {
+                        ui.close();
+                        self.reread_page_lines();
+                    }
+                    if ui.button("Re-read all lines in the book (keep boxes)").on_hover_text("OCR all lines on all pages again without detection; every corrected box stays exactly where it is (Ctrl+Shift+F5)").clicked() {
+                        ui.close();
+                        self.reread_all_lines();
+                    }
+                });
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Export EPUB").clicked() {
@@ -1777,7 +2059,7 @@ impl App {
                             ("Ctrl+E", "Mark the selected characters with emphasis dots (傍点)"),
                             ("F2 or double-click", "Edit the line's text"),
                             ("Esc", "Leave the text box"),
-                            ("1 … 8", "Line type: body, chapter title, section title, furigana, caption, page number, header, ignore"),
+                            ("1 … 9", "Line type: body, chapter title, section title, furigana, caption, page number, header, ignore, author / credit"),
                             ("P", "Start a new paragraph at this line (press again to cycle auto / yes / no)"),
                             ("Delete", "Remove the selected line (or zone)"),
                             ("Page Down / Page Up", "Next / previous page (Home / End: first / last)"),
@@ -1801,6 +2083,12 @@ impl App {
                             ("Q", "Other guesses for the selected line's unsure characters (←→, 1-9, Enter)"),
                             ("Ctrl+Shift+E", "Export EPUB"),
                             ("F1", "This list"),
+                            ("Ctrl+click / Shift+drag", "Pick several boxes (Page view); Ctrl+A picks every box on the page"),
+                            ("J", "Join the picked boxes into one line (one box: join it with the next)"),
+                            ("Shift+J", "Join every matching box below in this column / along this row"),
+                            ("O", "Reading order tool: click the boxes in the order they are read"),
+                            (", / .", "Move the selected line one place earlier / later in the reading order"),
+                            ("Ctrl+click (cutting tool)", "Cut the box exactly where you click, not only between characters"),
                             ("Ctrl+Z", "Undo"),
                             ("Ctrl+S", "Save"),
                             ("Ctrl+F", "Find and replace"),
@@ -1829,10 +2117,14 @@ impl App {
     fn find_ui(&mut self, ui: &mut Ui) {
         egui::Grid::new("find").num_columns(2).show(ui, |ui| {
             ui.label("Find");
-            ui.add(egui::TextEdit::singleline(&mut self.find.find).desired_width(260.0).font(egui::TextStyle::Heading));
+            let fid = egui::Id::unique("find-text");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.find.find).id(fid).desired_width(260.0).font(egui::TextStyle::Heading));
+            crate::textmenu::text_menu(ui, &r, fid, &mut self.find.find);
             ui.end_row();
             ui.label("Replace with");
-            ui.add(egui::TextEdit::singleline(&mut self.find.replace).desired_width(260.0).font(egui::TextStyle::Heading));
+            let rid = egui::Id::unique("replace-text");
+            let r = ui.add(egui::TextEdit::singleline(&mut self.find.replace).id(rid).desired_width(260.0).font(egui::TextStyle::Heading));
+            crate::textmenu::text_menu(ui, &r, rid, &mut self.find.replace);
             ui.end_row();
         });
         let needle = self.find.find.clone();
@@ -1912,7 +2204,9 @@ impl App {
 
     fn dict_settings(&mut self, ui: &mut Ui) {
         ui.heading("Dictionaries (Yomitan)");
-        ui.label(RichText::new("Yomitan dictionary files (.zip) tell the app how each kanji is read, so ruby is split per character correctly (身悶《みもだ》 → 身《み》悶《もだ》) and whole-word readings (今日《きょう》) stay whole. A kanji dictionary such as KANJIDIC helps most; word dictionaries such as JMdict help too.").small().color(MUTED));
+        ui.label(RichText::new("Yomitan dictionary files (.zip) tell the app how each kanji is read, so ruby is split per character correctly (身悶《みもだ》 → 身《み》悶《もだ》) and whole-word readings (今日《きょう》) stay whole.").small().color(MUTED));
+        ui.label(RichText::new("Best: a kanji dictionary — one listing each kanji's on and kun readings (KANJIDIC / KANJIDIC2 for Yomitan: its zip holds kanji_bank files). Also useful: a word dictionary with readings (JMdict, Jitendex: term_bank files) — it recognises words read as a whole and adds single-kanji words. Not used: frequency, pitch-accent or definition-only dictionaries.").small().color(MUTED));
+        ui.label(RichText::new("When: after a page is read (if \"Split ruby per character by itself\" is on in the Layout view), with \"Split all per kanji\" or M in the ruby check, and from the Edit menu. A reading is split only when the kanji's readings fit it one way only (or the furigana clearly sit beside each kanji); otherwise it is left whole.").small().color(MUTED));
         let mut remove = None;
         for (i, p) in self.settings.dicts.iter().enumerate() {
             ui.horizontal(|ui| {
@@ -2063,6 +2357,15 @@ impl App {
         if ui.checkbox(&mut self.settings.reread_after_resize, "Read a box again after it is moved or resized").changed() {
             self.settings.save();
         }
+        if ui.checkbox(&mut self.settings.reread_replace_all_ruby, "On re-read, replace and re-link every ruby (automatic and manual)")
+            .on_hover_text("Useful after changing OCR models or ruby detection. Every old reading is discarded before furigana is linked again; unchecked manual readings can be lost. Undo brings them back.")
+            .changed()
+        {
+            self.settings.save();
+        }
+        if self.settings.reread_replace_all_ruby {
+            ui.label(RichText::new("Full ruby replacement is on: re-reading discards manual readings too.").small().color(WARN));
+        }
         if ui
             .checkbox(
                 &mut self.pr.detect.infer_ruby_not_at_top,
@@ -2133,7 +2436,9 @@ impl App {
                 self.pending_reread = None;
                 let vb = self.page().map(|p| self.pr.page_vertical(p)).unwrap_or(self.pr.info.vertical);
                 if let Some(p) = self.page_mut() {
+                    if !p.manual_order {
                     crate::ocr::reading_order(&mut p.lines, vb);
+                }
                 }
                 if self.settings.reread_after_resize && self.page().is_some_and(|p| p.lines.iter().any(|l| l.id == id)) {
                     self.reread_lines(&[id]);
@@ -2182,7 +2487,7 @@ impl App {
         if let Some((msg, at, warn)) = self.toast.clone() {
             let age = at.elapsed().as_secs_f32();
             if age < 6.0 {
-                egui::Area::new(egui::Id::new("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -40.0]).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -40.0]).show(&ctx, |ui| {
                     egui::Frame::new().fill(if warn { Color32::from_rgb(90, 50, 40) } else { Color32::from_rgb(45, 70, 55) }).corner_radius(8.0).inner_margin(Margin::symmetric(14, 8)).stroke(Stroke::new(1.0, if warn { BAD } else { OK })).show(ui, |ui| {
                         ui.set_max_width(700.0);
                         ui.label(RichText::new(msg).color(Color32::WHITE));
@@ -2248,4 +2553,36 @@ fn setup_style(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(7.0, 2.5);
         s.spacing.interact_size.y = 20.0;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_ink_preview_only_expands_and_never_tightens() {
+        let line = Line::new(7, BBox::new(10.0, 20.0, 30.0, 80.0), true);
+        let outcomes = vec![
+            crate::layout::TightenOutcome {
+                line_id: 7,
+                before: BBox::new(12.0, 25.0, 30.0, 75.0),
+                after: BBox::new(12.0, 25.0, 30.0, 75.0),
+                expanded: BBox::new(5.0, 25.0, 30.0, 75.0),
+                could_expand: true,
+                shrank: true,
+                ..Default::default()
+            },
+            crate::layout::TightenOutcome {
+                line_id: 99,
+                could_expand: true,
+                ..Default::default()
+            },
+        ];
+        let preview = nearby_ink_previews(&[line], &outcomes);
+        assert_eq!(preview.len(), 1);
+        assert_eq!(preview[0].before, BBox::new(10.0, 20.0, 30.0, 80.0));
+        assert_eq!(preview[0].after, BBox::new(5.0, 20.0, 30.0, 80.0));
+        assert!(!preview[0].shrank);
+        assert!(preview[0].could_expand);
+    }
 }

@@ -17,6 +17,9 @@ mod auto;
 mod monoruby;
 mod dict;
 mod keys;
+mod textmenu;
+mod select;
+mod jxl;
 mod checkview;
 mod views;
 mod vtext;
@@ -50,12 +53,12 @@ fn main() -> eframe::Result<()> {
                 pr.pages.insert(0, cover);
                 pr.pages.push(pic);
                 let book = structure::build(&pr);
-                let load = |i: usize| sources::load_page(&pr.pages[i].source, 300);
+                let load = |i: usize| sources::load_picture(&pr.pages[i], 300);
                 let r = epub::write(&pr, &book, &out, &load, &|_| {});
                 let _ = std::fs::write(out.with_extension("txt"), structure::to_aozora(&pr, &book));
                 let _ = std::fs::write(out.with_extension("html"), epub::html(&pr, &book));
                 match r {
-                    Ok(w) => println!("{} chapters, {} pictures, {} bytes", w.chapters, w.pictures, w.bytes),
+                    Ok(w) => println!("{} chapters, {} pictures ({} JPEG XL repacked losslessly), {} bytes", w.chapters, w.pictures, w.jxl_transcoded, w.bytes),
                     Err(e) => eprintln!("{e:#}"),
                 }
                 std::process::exit(0);
@@ -77,6 +80,8 @@ fn main() -> eframe::Result<()> {
                         std::process::exit(1);
                     }
                 };
+                let resorted = pr.resort_auto_pages();
+                println!("{resorted} page(s) sorted again");
                 let changed = auto::guess_roles(&mut pr);
                 let toc = auto::toc_entries(&pr);
                 for i in 0..pr.pages.len() {
@@ -92,12 +97,34 @@ fn main() -> eframe::Result<()> {
                 for c in &book.chapters {
                     println!("chapter 「{}」 {} blocks{}", c.title, c.blocks.len(), if c.afterword { " (afterword)" } else { "" });
                 }
-                let load = |i: usize| sources::load_page(&pr.pages[i].source, 300);
+                let load = |i: usize| sources::load_picture(&pr.pages[i], 300);
                 match epub::write(&pr, &book, &out, &load, &|_| {}) {
-                    Ok(w) => println!("{} chapters, {} pictures, {} bytes", w.chapters, w.pictures, w.bytes),
+                    Ok(w) => println!("{} chapters, {} pictures ({} JPEG XL repacked losslessly), {} bytes", w.chapters, w.pictures, w.jxl_transcoded, w.bytes),
                     Err(e) => eprintln!("{e:#}"),
                 }
                 let _ = std::fs::write(out.with_extension("txt"), structure::to_aozora(&pr, &book));
+                std::process::exit(0);
+            }
+            "--order" => {
+                // print each page's reading order as the automatic sort gives it (read-only)
+                let prj = PathBuf::from(args.next().unwrap_or_default());
+                let pr = match model::Project::load(&prj) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("{e:#}");
+                        std::process::exit(1);
+                    }
+                };
+                for (i, p) in pr.pages.iter().enumerate().filter(|(_, p)| !p.lines.is_empty()) {
+                    let mut lines = p.lines.clone();
+                    ocr::reading_order(&mut lines, pr.page_vertical(p));
+                    let ids: Vec<String> = lines
+                        .iter()
+                        .filter(|l| l.kind.in_book())
+                        .map(|l| (p.lines.iter().position(|x| x.id == l.id).unwrap_or(0) + 1).to_string())
+                        .collect();
+                    println!("page {}: {}", i + 1, ids.join(" "));
+                }
                 std::process::exit(0);
             }
             "--write-sample" => {
@@ -130,6 +157,13 @@ fn main() -> eframe::Result<()> {
         {
             options.viewport = options.viewport.with_window_level(eframe::egui::WindowLevel::AlwaysOnBottom);
         }
+        #[cfg(target_os = "macos")]
+        {
+            options.event_loop_builder = Some(Box::new(|builder| {
+                use winit::platform::macos::EventLoopBuilderExtMacOS;
+                builder.with_activate_ignoring_other_apps(false);
+            }));
+        }
     }
     eframe::run_native("Utsushi", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot, open)))))
 }
@@ -156,7 +190,7 @@ fn make_project(out: &std::path::Path, scans: &[PathBuf]) -> i32 {
             pr.pages.push(model::Page::new(id, s));
         }
     }
-    let cfg = worker::Config { settings: pr.detect.clone(), zones: vec![], vertical_book: true, model_dir: String::new(), charspot_dir: String::new(), pdf_dpi: 300 };
+    let cfg = worker::Config { settings: pr.detect.clone(), zones: vec![], vertical_book: true, model_dir: String::new(), charspot_dir: String::new(), pdf_dpi: 300, replace_all_ruby: false };
     let (mut engine, mut charspot) = (None, None);
     for i in 0..pr.pages.len() {
         let job = worker::Job { page_index: i, page_id: pr.pages[i].id, source: pr.pages[i].source.clone(), keep_boxes: None };
@@ -208,6 +242,7 @@ fn cli_read(p: &std::path::Path) -> i32 {
         model_dir: String::new(),
         charspot_dir: String::new(),
         pdf_dpi: 300,
+        replace_all_ruby: false,
     };
     let mut engine = None;
     let t = std::time::Instant::now();

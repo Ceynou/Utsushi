@@ -50,6 +50,9 @@ Look at a screenshot after any UI change; the person's screen is 1366×768.
 | `auto.rs` | Page-type guessing, page numbers / headers / titles, punctuation tidy |
 | `structure.rs` | Lines → book: chapters, paragraphs, spoken lines, placement, punctuation check |
 | `epub.rs` | EPUB 3 writer (電書協 layout), HTML export |
+| `select.rs` | Several boxes picked at once: join, remove, set type; reading order set by hand |
+| `jxl.rs` | JPEG XL export: original JPEG found (file, ZIP, `pdfimages -j`), cut with `jpegtran`, repacked with `cjxl --lossless_jpeg=1`; else from pixels |
+| `textmenu.rs` | Right-click menu for text boxes (cut/copy/paste, clipboard preview via arboard) |
 | `vtext.rs` | Font discovery and vertical text drawing |
 | `sample.rs` | Built-in sample page and project |
 
@@ -59,6 +62,16 @@ Look at a screenshot after any UI change; the person's screen is 1366×768.
   per-kanji readings joined with `・` (`｜鼓膜《こ・まく》`), emphasis `《《…》》`. Use
   `Annotated::parse` / `render` to edit text without breaking the notation.
 - Coordinates are page pixels of the page's own image (a split page's own crop).
+- `ocr::reading_order` sorts text lines first, then furigana, then headers / page numbers, each
+  on its own; `Project::resort_auto_pages` re-sorts pages whose order wasn't set by hand (done
+  when a project is opened). `--order project.json` prints each page's automatic order.
+- eframe must keep its `clipboard` feature (default features are off): without it copying never
+  reaches the system clipboard.
+- `Page::crop` (0..1) only applies when the page goes into the book as a picture
+  (`sources::load_picture`); line boxes keep the page's own coordinates.
+- A reader guess (`CharGuess`) may cover several characters (――, !?): go through
+  `Line::char_slots` / `token_span`, never assume `chars.len()` equals the text length.
+- `Page::manual_order`: the person set the reading order; never re-sort such a page automatically.
 - Edits that change lines call `self.snapshot()` first (undo) and `self.changed()` after.
 - Pages the person typed (`role_by_person`) and lines they set are never overwritten by guesses.
 - Automatic steps must not guess blindly: when evidence is missing, leave things as they are.

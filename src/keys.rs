@@ -14,6 +14,9 @@ pub enum Cmd {
     View(Mode),
     ReadPage,
     ReadUnread,
+    RereadPage,
+    RereadAll,
+    LinkRubyBook,
     Stop,
     Save,
     ExportEpub,
@@ -44,6 +47,12 @@ pub enum Cmd {
     TidyBook,
     MarkBook,
     SplitSpreads,
+    Join,
+    JoinAxis,
+    OrderTool,
+    AutoOrder,
+    SelectAll,
+    ClearBoxes,
     PageType(PageRole),
     LineKind(LineKind),
 }
@@ -57,6 +66,9 @@ pub fn commands() -> Vec<(Cmd, String, &'static str)> {
         (Cmd::View(Mode::Book), "Go to the Book view".into(), "Ctrl+4"),
         (Cmd::ReadPage, "Read this page".into(), "F5"),
         (Cmd::ReadUnread, "Read every unread page".into(), "Shift+F5"),
+        (Cmd::RereadPage, "Re-read this page's lines without detection (keep boxes)".into(), "Ctrl+F5"),
+        (Cmd::RereadAll, "Re-read all lines in the book without detection (keep boxes)".into(), "Ctrl+Shift+F5"),
+        (Cmd::LinkRubyBook, "Link all ruby readings to their lines in the whole book".into(), ""),
         (Cmd::Stop, "Stop reading".into(), ""),
         (Cmd::Save, "Save the project".into(), "Ctrl+S"),
         (Cmd::ExportEpub, "Export EPUB".into(), "Ctrl+Shift+E"),
@@ -87,12 +99,18 @@ pub fn commands() -> Vec<(Cmd, String, &'static str)> {
         (Cmd::TidyBook, "Tidy punctuation in the whole book".into(), ""),
         (Cmd::MarkBook, "Find page numbers, headers and chapter titles".into(), ""),
         (Cmd::SplitSpreads, "Split two-page spreads…".into(), ""),
+        (Cmd::Join, "Join the picked boxes (or the selected one with the next)".into(), "J"),
+        (Cmd::JoinAxis, "Join every box below in this column / along this row".into(), "Shift+J"),
+        (Cmd::OrderTool, "Set the reading order by clicking boxes".into(), "O"),
+        (Cmd::AutoOrder, "Sort the reading order automatically again".into(), ""),
+        (Cmd::SelectAll, "Pick every box on this page".into(), "Ctrl+A"),
+        (Cmd::ClearBoxes, "Remove every box on this page".into(), ""),
     ];
     for r in PageRole::ALL {
         v.push((Cmd::PageType(r), format!("Page type: {}", r.label()), ""));
     }
     for (i, k) in LineKind::ALL.iter().enumerate() {
-        v.push((Cmd::LineKind(*k), format!("Line type: {}", k.label()), ["1", "2", "3", "4", "5", "6", "7", "8"][i]));
+        v.push((Cmd::LineKind(*k), format!("Line type: {}", k.label()), ["1", "2", "3", "4", "5", "6", "7", "8", "9"][i]));
     }
     v
 }
@@ -193,6 +211,17 @@ impl App {
                     self.read_pages(idx);
                 }
             }
+            Cmd::RereadPage => {
+                if !self.worker.is_busy() {
+                    self.reread_page_lines();
+                }
+            }
+            Cmd::RereadAll => {
+                if !self.worker.is_busy() {
+                    self.reread_all_lines();
+                }
+            }
+            Cmd::LinkRubyBook => self.link_ruby_bulk(true),
             Cmd::Stop => self.worker.cancel.store(true, std::sync::atomic::Ordering::SeqCst),
             Cmd::Save => self.save(false),
             Cmd::ExportEpub => self.export_epub(),
@@ -246,6 +275,19 @@ impl App {
                 self.split_opts.open = true;
                 self.mode = Mode::Page;
             }
+            Cmd::Join => self.join_selection(),
+            Cmd::JoinAxis => self.join_reading_axis(),
+            Cmd::OrderTool => {
+                self.order_tool = if self.order_tool.is_some() { None } else { Some(0) };
+                self.mode = Mode::Page;
+                self.split_tool = false;
+            }
+            Cmd::AutoOrder => self.auto_order(),
+            Cmd::SelectAll => {
+                self.mode = Mode::Page;
+                self.select_all_boxes();
+            }
+            Cmd::ClearBoxes => self.clear_page_boxes(),
             Cmd::PageType(r) => {
                 if let Some(p) = self.page_mut() {
                     p.role = r;
@@ -283,7 +325,11 @@ impl App {
             if i.consume_key(M::NONE, Key::F1) {
                 todo.push(Cmd::Keys);
             }
-            if i.consume_key(M::SHIFT, Key::F5) {
+            if i.consume_key(M::COMMAND | M::SHIFT, Key::F5) {
+                todo.push(Cmd::RereadAll);
+            } else if i.consume_key(M::COMMAND, Key::F5) {
+                todo.push(Cmd::RereadPage);
+            } else if i.consume_key(M::SHIFT, Key::F5) {
                 todo.push(Cmd::ReadUnread);
             } else if i.consume_key(M::NONE, Key::F5) {
                 todo.push(Cmd::ReadPage);
@@ -329,19 +375,27 @@ impl App {
         self.alt_pick = Some((l.id, first));
     }
 
-    /// Put guess `alt` in place of character `i` of a line, as the person chose it.
-    pub fn replace_char(&mut self, line_id: u64, i: usize, alt: &str) {
+    /// Put guess `alt` in place of the reader's guess `t` of a line (which may cover several
+    /// characters, as ―― does), as the person chose it.
+    pub fn replace_char(&mut self, line_id: u64, t: usize, alt: &str) {
         let cur = self.cur;
         if let Some(l) = self.pr.pages.get_mut(cur).and_then(|p| p.lines.iter_mut().find(|l| l.id == line_id)) {
-            let mi = plain_to_markup_index(&l.text, i);
-            let mut cs: Vec<char> = l.text.chars().collect();
-            if mi < cs.len() && i < l.chars.len() {
-                cs.splice(mi..mi + 1, alt.chars());
-                l.text = cs.into_iter().collect();
-                l.chars[i].ch = alt.to_string();
-                l.chars[i].p = 1.0;
-                l.ocr_text = l.chars.iter().map(|c| c.ch.as_str()).collect();
+            if t >= l.chars.len() || l.char_slots().is_none() {
+                return;
             }
+            let (start, len) = l.token_span(t);
+            let mut an = Annotated::parse(&l.text);
+            let end = (start + len).min(an.chars.len());
+            let new: Vec<char> = alt.chars().collect();
+            let delta = new.len() as isize - (end - start) as isize;
+            an.chars.splice(start..end, new);
+            let shift = |k: usize| if k >= end { (k as isize + delta).max(0) as usize } else { k };
+            an.ruby = an.ruby.into_iter().map(|r| (if r.0 >= end { shift(r.0) } else { r.0 }, shift(r.1), r.2)).filter(|r| r.0 < r.1).collect();
+            an.emph = an.emph.into_iter().map(|e| (if e.0 >= end { shift(e.0) } else { e.0 }, shift(e.1))).filter(|e| e.0 < e.1).collect();
+            l.text = an.render();
+            l.chars[t].ch = alt.to_string();
+            l.chars[t].p = 1.0;
+            l.ocr_text = l.chars.iter().map(|c| c.ch.as_str()).collect();
         }
         self.changed();
     }
@@ -367,7 +421,7 @@ impl App {
         p.sel = p.sel.min(list.len().saturating_sub(1));
         let mut run = None;
         let mut close = esc;
-        egui::Window::new("Commands").id(egui::Id::new("command-palette-2")).collapsible(false).resizable(false).title_bar(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).min_width(480.0).max_width(480.0).show(ctx, |ui| {
+        egui::Window::new("Commands").id(egui::Id::unique("command-palette-2")).collapsible(false).resizable(false).title_bar(false).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0]).min_width(480.0).max_width(480.0).show(ctx, |ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut p.query).hint_text("Type a command…  (↑↓ choose · Enter run · Esc close)").desired_width(f32::INFINITY).font(egui::TextStyle::Heading));
             if p.just_opened {
                 r.request_focus();
@@ -510,7 +564,7 @@ impl App {
         }
         k = k.min(n - 1);
         let mut pick: Option<String> = digit.and_then(|d| line.chars[k].alts.get(d).map(|a| a.0.clone()));
-        let mut close = esc;
+        let close = esc;
         egui::Window::new("Other guesses").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 70.0]).show(ctx, |ui| {
             ui.label(RichText::new("←→ choose a character · 1-9 take a guess · Enter: line correct & next · Esc close").small().color(MUTED));
             ui.horizontal_wrapped(|ui| {

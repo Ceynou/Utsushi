@@ -26,13 +26,15 @@ pub struct Config {
     pub model_dir: String,
     pub charspot_dir: String,
     pub pdf_dpi: u32,
+    /// On a box re-read, discard every old ruby annotation before linking fresh furigana.
+    pub replace_all_ruby: bool,
 }
 
 pub enum Msg {
     Status(String),
-    PageDone { page_id: u64, lines: Vec<Line>, size: (u32, u32), note: Option<String>, stats: PageStats },
+    PageDone { page_id: u64, lines: Vec<Line>, size: (u32, u32), note: Option<String>, stats: PageStats, replace_all_ruby: bool },
     PageFailed { page_id: u64, error: String },
-    Finished { cancelled: bool, pages: usize, skipped: usize },
+    Finished { cancelled: bool, pages: usize, skipped: usize, kept_boxes: bool },
 }
 
 pub struct Worker {
@@ -59,6 +61,7 @@ impl Worker {
                 let mut charspot: Option<CharSpot> = None;
                 while let Ok((jobs, cfg)) = jrx.recv() {
                     let batch = jobs.len();
+                    let kept_boxes = jobs.iter().all(|j| j.keep_boxes.is_some());
                     let mut n = 0;
                     let mut cancelled = false;
                     for job in jobs {
@@ -74,7 +77,7 @@ impl Worker {
                         // a crash on one page must not stop the reader (it would wait forever)
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_page(&mut engine, &mut charspot, &job, &cfg, &send)));
                         match r {
-                            Ok(Ok((lines, size, note, stats))) => send(Msg::PageDone { page_id: job.page_id, lines, size, note, stats }),
+                            Ok(Ok((lines, size, note, stats))) => send(Msg::PageDone { page_id: job.page_id, lines, size, note, stats, replace_all_ruby: cfg.replace_all_ruby }),
                             Ok(Err(e)) => send(Msg::PageFailed { page_id: job.page_id, error: format!("{e:#}") }),
                             Err(p) => {
                                 let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
@@ -86,7 +89,7 @@ impl Worker {
                         n += 1;
                     }
                     c2.store(false, Ordering::SeqCst);
-                    let _ = mtx.send(Msg::Finished { cancelled, pages: n, skipped: batch - n });
+                    let _ = mtx.send(Msg::Finished { cancelled, pages: n, skipped: batch - n, kept_boxes });
                     ctx.request_repaint();
                 }
             })

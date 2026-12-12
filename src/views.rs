@@ -2,7 +2,7 @@
 
 use crate::app::*;
 use crate::model::*;
-use crate::vtext::{book_font, vchar};
+use crate::vtext::{book_font, hchar_grid, hchar_visual, reliable_grid_anchor, vchar, vchar_grid, vchar_visual};
 use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 #[derive(Clone, Copy)]
@@ -429,7 +429,7 @@ impl App {
             let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
             let (n, p) = if check && vertical { (left || down, right || up) } else { (down || right, up || left) };
             let mut kind = None;
-            for (k, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8].iter().enumerate() {
+            for (k, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].iter().enumerate() {
                 if i.consume_key(egui::Modifiers::NONE, *key) {
                     kind = Some(LineKind::ALL[k]);
                 }
@@ -454,13 +454,52 @@ impl App {
             self.confirm_and_next();
         }
         if del {
-            self.delete_sel();
+            self.delete_selection();
         }
         if f2 {
             self.focus_editor = true;
         }
         if let Some(k) = kind {
-            self.set_kind(k);
+            self.set_kind_selection(k);
+        }
+        use egui::Modifiers as M;
+        let (j, axis_j, comma, period, esc, sel_all, o_key) = ui.input_mut(|i| {
+            (
+                i.consume_key(M::NONE, Key::J),
+                i.consume_key(M::SHIFT, Key::J),
+                i.consume_key(M::NONE, Key::Comma),
+                i.consume_key(M::NONE, Key::Period),
+                (!self.multi.is_empty() || self.order_tool.is_some() || self.crop_tool) && i.consume_key(M::NONE, Key::Escape),
+                self.mode == Mode::Page && i.consume_key(M::COMMAND, Key::A),
+                i.consume_key(M::NONE, Key::O),
+            )
+        });
+        if j {
+            self.join_selection();
+        }
+        if axis_j {
+            self.join_reading_axis();
+        }
+        if comma {
+            self.move_in_order(-1);
+        }
+        if period {
+            self.move_in_order(1);
+        }
+        if esc {
+            self.multi.clear();
+            self.order_tool = None;
+            self.crop_tool = false;
+        }
+        if sel_all {
+            self.select_all_boxes();
+        }
+        if o_key {
+            self.order_tool = if self.order_tool.is_some() { None } else { Some(0) };
+            if self.order_tool.is_some() {
+                self.mode = Mode::Page;
+                self.split_tool = false;
+            }
         }
         if p_key {
             if let Some(l) = self.sel_line_mut() {
@@ -622,7 +661,8 @@ impl App {
         } else {
             Color32::from_rgb(35, 50, 44)
         };
-        let mut do_expand_clipped = false;
+        let mut do_preview_clipped = false;
+        let mut do_apply_ink = false;
         let mut do_dismiss_prompt = false;
         let mut do_all_pages: Option<bool> = None;
         let mut do_undo = false;
@@ -665,21 +705,22 @@ impl App {
                                     .strong(),
                             );
                             if ui
-                                .small_button(RichText::new(format!("⤢ Expand ({})", rep.expandable_count)).color(WARN).strong())
-                                .on_hover_text("Expand only the edges where characters or ink extend outside the current box")
+                                .small_button(RichText::new(format!("⤢ Nearby ink… ({})", rep.expandable_count)).color(WARN).strong())
+                                .on_hover_text("Preview expand-only boxes around nearby characters or ink; nothing changes until you press Apply")
                                 .clicked()
                             {
-                                do_expand_clipped = true;
+                                do_preview_clipped = true;
                             }
                             if rep.prompt_expand_open && ui.small_button("Keep shrink-only").clicked() {
                                 do_dismiss_prompt = true;
                             }
                         }
                         let with_ruby = matches!(rep.kind, BulkActionKind::InferRuby | BulkActionKind::InferRubyAndTighten);
-                        if ui
-                            .small_button("Apply to all pages")
-                            .on_hover_text("Run this bulk action on every read page in the book")
-                            .clicked()
+                        if !rep.nearby_ink
+                            && ui
+                                .small_button("Apply to all pages")
+                                .on_hover_text("Run this bulk action on every read page in the book")
+                                .clicked()
                         {
                             do_all_pages = Some(with_ruby);
                         }
@@ -687,6 +728,22 @@ impl App {
                             do_undo = true;
                         }
                         if ui.small_button("×").on_hover_text("Hide this result banner").clicked() {
+                            do_close = true;
+                        }
+                    } else if rep.nearby_ink {
+                        ui.separator();
+                        if self.mode != Mode::Page && ui.small_button("View on page").clicked() {
+                            switch_to_page = true;
+                        }
+                        ui.label(RichText::new("Boxes only · no OCR").small().color(MUTED));
+                        if ui
+                            .small_button(RichText::new("✓ Apply boxing").strong().color(OK))
+                            .on_hover_text("Apply only the expand-only boxes shown in this preview; text is not read again")
+                            .clicked()
+                        {
+                            do_apply_ink = true;
+                        }
+                        if ui.small_button("Cancel").on_hover_text("Dismiss the preview without changing any boxes").clicked() {
                             do_close = true;
                         }
                     } else {
@@ -698,8 +755,11 @@ impl App {
         if switch_to_page {
             self.mode = Mode::Page;
         }
-        if do_expand_clipped {
-            self.expand_clipped_in_report();
+        if do_preview_clipped {
+            self.preview_clipped_in_report();
+        }
+        if do_apply_ink {
+            self.apply_nearby_ink_preview();
         }
         if do_dismiss_prompt {
             if let Some(b) = self.bulk_report.as_mut() {
@@ -727,6 +787,22 @@ impl App {
         let before_stroke = Stroke::new(1.3, Color32::from_rgba_unmultiplied(255, 185, 95, 210));
         let after_stroke = Stroke::new(2.0, Color32::from_rgb(80, 240, 155));
         let expand_stroke = Stroke::new(1.5, WARN);
+
+        if rep.nearby_ink {
+            for o in &rep.outcomes {
+                let before = xf.r(&o.before);
+                let after = xf.r(&o.after);
+                if rep.preview_only {
+                    painter.rect_filled(after, 1.0, Color32::from_rgba_unmultiplied(255, 190, 65, 30));
+                }
+                draw_dashed_rect(painter, before, before_stroke, 5.0, 4.0);
+                draw_dashed_rect(painter, after, if rep.preview_only { expand_stroke } else { after_stroke }, 7.0, 4.0);
+                let label = if rep.preview_only { "nearby ink — preview" } else { "nearby ink — applied" };
+                let at = after.left_top() + Vec2::new(4.0, -3.0);
+                painter.text(at, Align2::LEFT_BOTTOM, label, FontId::proportional(10.5), if rep.preview_only { WARN } else { OK });
+            }
+            return;
+        }
 
         let mut placed_pills: Vec<Rect> = Vec::new();
         for o in &rep.outcomes {
@@ -925,7 +1001,14 @@ impl App {
             if btn_ta.clicked() {
                 me.tighten_page_boxes(&ctx_bar);
             }
-            if ui.small_button("Expand").on_hover_text("Expand the selected box on all sides (E, Shift+E: all)").clicked() {
+            if ui
+                .small_button("Nearby ink…")
+                .on_hover_text("Button-only: preview boxes expanded to nearby characters or ink, then Apply or Cancel; no OCR and no automatic text changes")
+                .clicked()
+            {
+                me.preview_nearby_ink(&ctx_bar, me.sel.is_some());
+            }
+            if ui.small_button("Expand").on_hover_text("Expand the selected box on all sides by a fixed margin (E, Shift+E: all)").clicked() {
                 if me.sel.is_some() {
                     me.expand_selected_box(8.0);
                 } else {
@@ -941,6 +1024,18 @@ impl App {
             }
             if ui.small_button("Same width").on_hover_text("Give every body line box on this page the same thickness (U / Shift+U)").clicked() {
                 me.uniform_thickness_page();
+            }
+            if let Some(seed) = me.sel_line() {
+                let vertical = seed.vertical;
+                let count = crate::select::reading_axis_group(&me.page().unwrap().lines, seed.id).len().saturating_sub(1);
+                let label = if vertical { format!("Join below +{count}") } else { format!("Join along row +{count}") };
+                if ui
+                    .small_button(label)
+                    .on_hover_text("Automatically join every matching box after this one along the reading axis (Shift+J); other columns and furigana stay separate")
+                    .clicked()
+                {
+                    me.join_reading_axis();
+                }
             }
             let btn_ir = ui
                 .small_button("Infer ruby")
@@ -960,8 +1055,77 @@ impl App {
             if btn_irt.clicked() {
                 me.infer_ruby_and_tighten_page(&ctx_bar);
             }
+            ui.label(RichText::new("margin").small().color(MUTED));
+            let mut pad = me.pr.detect.pad;
+            if ui.add(egui::DragValue::new(&mut pad).range(0.0..=40.0).speed(0.5).suffix("%")).on_hover_text("Room tightening leaves around the ink, in % of the line's width: raise it if tightening cuts characters").changed() {
+                me.pr.detect.pad = pad;
+                me.hover_report = None;
+                me.changed();
+            }
             ui.checkbox(&mut me.show_char_boxes, "Chars").on_hover_text("Show per-character boxes spotted by CharSpot");
             ui.checkbox(&mut me.overlay_text, "Text");
+            ui.separator();
+            let cropping = me.crop_tool;
+            if ui.selectable_label(cropping, "Crop").on_hover_text("Drag over the page to choose the part kept when it goes into the book as a picture (cover, colour pages, illustrations, comic pages…)").clicked() {
+                me.crop_tool = !cropping;
+                me.split_tool = false;
+                me.order_tool = None;
+            }
+            if ui.small_button("Trim").on_hover_text("Crop the picture to what is printed, dropping the plain margins of the scan").clicked() {
+                if let Some(img) = me.page_image_blocking(&ctx_bar) {
+                    match crate::sources::trim_bounds(&img) {
+                        Some(r) => {
+                            if let Some(p) = me.page_mut() {
+                                p.crop = Some(r);
+                            }
+                            me.changed();
+                            me.notify("Picture trimmed to its printed area");
+                        }
+                        None => me.notify("Nothing to trim: the picture fills the page"),
+                    }
+                }
+            }
+            if me.page().is_some_and(|p| p.crop.is_some()) && ui.small_button("Uncrop").clicked() {
+                if let Some(p) = me.page_mut() {
+                    p.crop = None;
+                }
+                me.changed();
+            }
+            let ordering = me.order_tool.is_some();
+            if ui.selectable_label(ordering, "Order").on_hover_text("Set the reading order: click the boxes one after another (O). , and . move the selected line earlier / later").clicked() {
+                me.order_tool = if ordering { None } else { Some(0) };
+                me.split_tool = false;
+            }
+            if me.page().is_some_and(|p| p.manual_order) && ui.small_button("Auto order").on_hover_text("Sort the reading order from the layout again").clicked() {
+                me.auto_order();
+            }
+            if me.multi.len() > 1 {
+                ui.separator();
+                ui.label(RichText::new(format!("{} picked", me.multi.len())).strong().color(Color32::from_rgb(90, 220, 255)));
+                if ui.small_button("Join (J)").on_hover_text("Make one line of them, in reading order").clicked() {
+                    me.join_selection();
+                }
+                if ui.small_button("Remove (Del)").clicked() {
+                    me.delete_selection();
+                }
+                ui.menu_button("Type…", |ui| {
+                    for (i, k) in LineKind::ALL.iter().enumerate() {
+                        if ui.button(format!("{}  {}", i + 1, k.label())).clicked() {
+                            me.set_kind_selection(*k);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if let Some(p) = me.page() {
+                if !p.role.is_read() && !p.lines.is_empty() {
+                    let n = p.lines.len();
+                    ui.separator();
+                    if ui.small_button(format!("Remove its {n} boxes")).on_hover_text("This page goes into the book as a picture, so its text boxes aren't used").clicked() {
+                        me.clear_page_boxes();
+                    }
+                }
+            }
         });
         self.update_hover_preview(&ctx_bar, hovered_action);
         self.bulk_report_bar(ui);
@@ -1030,16 +1194,54 @@ impl App {
             painter.line_segment([top, bottom], Stroke::new(2.0, ACCENT));
             painter.text(top + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, "✂", FontId::proportional(18.0), ACCENT);
         }
+        // the part of the page kept as its picture
+        if let Some(c) = self.page().and_then(|p| p.crop) {
+            let r = Rect::from_min_max(xf.p(c.x0 * size[0], c.y0 * size[1]), xf.p(c.x1 * size[0], c.y1 * size[1]));
+            let page_r = Rect::from_min_max(xf.p(0.0, 0.0), xf.p(size[0], size[1]));
+            let shade = Color32::from_black_alpha(150);
+            painter.rect_filled(Rect::from_min_max(page_r.min, Pos2::new(page_r.max.x, r.min.y)), 0.0, shade);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(page_r.min.x, r.max.y), page_r.max), 0.0, shade);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(page_r.min.x, r.min.y), Pos2::new(r.min.x, r.max.y)), 0.0, shade);
+            painter.rect_filled(Rect::from_min_max(Pos2::new(r.max.x, r.min.y), Pos2::new(page_r.max.x, r.max.y)), 0.0, shade);
+            draw_dashed_rect(&painter, r, Stroke::new(1.5, ACCENT), 8.0, 5.0);
+            if self.crop_tool {
+                draw_handles(&painter, r);
+            }
+        }
+        if self.crop_tool {
+            let banner = Rect::from_min_size(resp.rect.left_top() + Vec2::new(10.0, 8.0), Vec2::new(resp.rect.width().min(560.0) - 20.0, 26.0));
+            painter.rect_filled(banner, 6.0, Color32::from_black_alpha(200));
+            painter.text(banner.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, "Crop — drag over the part to keep; drag the crop's corners or edges to resize it, inside to move it · Esc: done", FontId::proportional(12.5), Color32::WHITE);
+        }
+        // boxes picked together
+        for l in lines.iter().filter(|l| self.multi.contains(&l.id)) {
+            let r = xf.r(&l.bbox);
+            painter.rect_filled(r, 1.0, Color32::from_rgba_unmultiplied(90, 220, 255, 40));
+            painter.rect_stroke(r.expand(2.0), 2.0, Stroke::new(2.0, Color32::from_rgb(90, 220, 255)), StrokeKind::Outside);
+        }
+        if let Some(next) = self.order_tool {
+            // the reading order of the text lines, big, while it is being set
+            for (k, l) in lines.iter().filter(|l| l.kind.in_book()).enumerate() {
+                let r = xf.r(&l.bbox);
+                let done = k < next;
+                let c = Pos2::new(r.center().x, r.top() + 12.0);
+                painter.circle_filled(c, 11.0, if done { ACCENT } else { Color32::from_black_alpha(170) });
+                painter.text(c, Align2::CENTER_CENTER, (k + 1).to_string(), FontId::proportional(12.0), Color32::WHITE);
+            }
+            let banner = Rect::from_min_size(resp.rect.left_top() + Vec2::new(10.0, 8.0), Vec2::new(resp.rect.width().min(560.0) - 20.0, 26.0));
+            painter.rect_filled(banner, 6.0, Color32::from_black_alpha(200));
+            painter.text(banner.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, format!("Reading order — click the text boxes in order, or draw one stroke across them (next: {}) · Esc or O: done", next + 1), FontId::proportional(12.5), Color32::WHITE);
+        }
         if let Some(r) = sel_rect {
             painter.rect_stroke(r.expand(2.0), 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
-            if !self.split_tool {
+            if !self.split_tool && self.multi.len() <= 1 {
                 draw_handles(&painter, r);
             }
         }
         if self.split_tool {
             let banner = Rect::from_min_size(resp.rect.left_top() + Vec2::new(10.0, 8.0), Vec2::new(resp.rect.width().min(560.0) - 20.0, 26.0));
             painter.rect_filled(banner, 6.0, Color32::from_black_alpha(200));
-            let msg = if self.sel.is_some() { "✂ Cutting tool — click where to cut the white box · Shift+click: lengthwise · ←→↑↓ + Enter · Esc: done" } else { "✂ Cutting tool — click a box to pick it, then click where to cut it · Esc: done" };
+            let msg = if self.sel.is_some() { "✂ Cutting tool — click between characters · Ctrl+click: cut anywhere · Shift+click: lengthwise · ←→↑↓ + Enter · Esc" } else { "✂ Cutting tool — click a box to pick it, then click where to cut it · Esc: done" };
             painter.text(banner.left_center() + Vec2::new(8.0, 0.0), Align2::LEFT_CENTER, msg, FontId::proportional(12.5), Color32::WHITE);
             if let Some(l) = self.sel_line().cloned() {
                 let r = xf.r(&l.bbox);
@@ -1055,6 +1257,21 @@ impl App {
                         let (lo, hi) = if l.vertical { (l.bbox.x0, l.bbox.x1) } else { (l.bbox.y0, l.bbox.y1) };
                         if at > lo + 2.0 && at < hi - 2.0 {
                             cut = Some((0, at, true));
+                        }
+                    } else if ui.input(|i| i.modifiers.command) {
+                        // free cut: exactly where the pointer is; the text is shared out by
+                        // where its characters sit (a ruby word stays on the side holding most of it)
+                        let along = if l.vertical { y } else { x };
+                        let (lo, hi) = if l.vertical { (l.bbox.y0, l.bbox.y1) } else { (l.bbox.x0, l.bbox.x1) };
+                        if along > lo + 1.0 && along < hi - 1.0 {
+                            let geo = line_geo(&l, None);
+                            let mut k = geo.centers.iter().filter(|c| **c < along).count();
+                            let an = Annotated::parse(&l.text);
+                            if let Some(r) = an.ruby.iter().find(|r| r.0 < k && k < r.1) {
+                                k = if k - r.0 >= r.1 - k { r.1 } else { r.0 };
+                            }
+                            cut = Some((k, along, false));
+                            self.split_k = None;
                         }
                     } else {
                         let along = if l.vertical { y } else { x };
@@ -1132,7 +1349,31 @@ impl App {
                 let active_edge = sel_rect.and_then(|r| edge_hit(r, pp).or_else(|| edge_hit(r, cur_p)));
                 let active_inside = sel_rect.is_some_and(|r| r.contains(pp)) && self.sel.is_some();
 
-                self.drag = if let (Some(c), Some(id)) = (active_corner, self.sel) {
+                let shift = ui.input(|i| i.modifiers.shift);
+                self.drag = if self.crop_tool {
+                    // an existing crop: its corners and edges resize it, inside moves it
+                    let crop = self.page().and_then(|p| p.crop);
+                    let cr = crop.map(|c| Rect::from_min_max(xf.p(c.x0 * size[0], c.y0 * size[1]), xf.p(c.x1 * size[0], c.y1 * size[1])));
+                    match (crop, cr) {
+                        (Some(c), Some(r)) => {
+                            if let Some(k) = corner_hit(r, pp) {
+                                Drag::CropCorner { corner: k }
+                            } else if let Some(e) = edge_hit(r, pp) {
+                                Drag::CropEdge { edge: e }
+                            } else if r.contains(pp) {
+                                Drag::CropMove { dx: x - c.x0 * size[0], dy: y - c.y0 * size[1] }
+                            } else {
+                                Drag::Crop { x, y }
+                            }
+                        }
+                        _ => Drag::Crop { x, y },
+                    }
+                } else if self.order_tool.is_some() {
+                    self.order_path = vec![(x, y)];
+                    Drag::OrderPath
+                } else if shift {
+                    Drag::Select { x, y }
+                } else if let (Some(c), Some(id)) = (active_corner, self.sel) {
                     self.snapshot();
                     Drag::Resize { id, corner: c }
                 } else if let (Some(e), Some(id)) = (active_edge, self.sel) {
@@ -1189,6 +1430,42 @@ impl App {
                     Drag::NewBox { x: sx, y: sy } => {
                         painter.rect_stroke(xf.r(&BBox::new(sx, sy, x, y)), 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Middle);
                     }
+                    Drag::Crop { x: sx, y: sy } => {
+                        draw_dashed_rect(&painter, xf.r(&BBox::new(sx, sy, x, y)), Stroke::new(2.0, ACCENT), 8.0, 5.0);
+                    }
+                    Drag::CropCorner { .. } | Drag::CropEdge { .. } | Drag::CropMove { .. } => {
+                        let drag = self.drag;
+                        if let Some(p) = self.page_mut() {
+                            if let Some(c) = p.crop {
+                                let mut b = BBox::new(c.x0 * size[0], c.y0 * size[1], c.x1 * size[0], c.y1 * size[1]);
+                                match drag {
+                                    Drag::CropCorner { corner } => resize_box(&mut b, corner, x, y),
+                                    Drag::CropEdge { edge } => move_edge(&mut b, edge, x, y),
+                                    Drag::CropMove { dx, dy } => {
+                                        let (w, h) = (b.w(), b.h());
+                                        let nx = (x - dx).clamp(0.0, size[0] - w);
+                                        let ny = (y - dy).clamp(0.0, size[1] - h);
+                                        b = BBox::new(nx, ny, nx + w, ny + h);
+                                    }
+                                    _ => {}
+                                }
+                                let b = b.clamp(size[0], size[1]);
+                                if b.w() > 20.0 && b.h() > 20.0 {
+                                    p.crop = Some(BBox::new(b.x0 / size[0], b.y0 / size[1], b.x1 / size[0], b.y1 / size[1]));
+                                }
+                            }
+                        }
+                    }
+                    Drag::OrderPath => {
+                        if self.order_path.last().is_none_or(|p| (p.0 - x).abs() + (p.1 - y).abs() > 2.0) {
+                            self.order_path.push((x, y));
+                        }
+                        let pts: Vec<Pos2> = self.order_path.iter().map(|p| xf.p(p.0, p.1)).collect();
+                        painter.add(egui::Shape::line(pts, Stroke::new(3.0, ACCENT)));
+                    }
+                    Drag::Select { x: sx, y: sy } => {
+                        draw_dashed_rect(&painter, xf.r(&BBox::new(sx, sy, x, y)), Stroke::new(1.5, Color32::from_rgb(90, 220, 255)), 6.0, 4.0);
+                    }
                     _ => {}
                 }
             }
@@ -1204,10 +1481,46 @@ impl App {
                         }
                     }
                 }
+                Drag::Crop { x: sx, y: sy } => {
+                    if let Some(pp) = pointer {
+                        let (x, y) = xf.inv(pp);
+                        let b = BBox::new(sx, sy, x, y).clamp(size[0], size[1]);
+                        if b.w() > 20.0 && b.h() > 20.0 {
+                            if let Some(p) = self.page_mut() {
+                                p.crop = Some(BBox::new(b.x0 / size[0], b.y0 / size[1], b.x1 / size[0], b.y1 / size[1]));
+                            }
+                            self.changed();
+                            self.notify("Picture cropped: drag its corners or edges to adjust (Uncrop gives the whole page back)");
+                        }
+                    }
+                }
+                Drag::CropCorner { .. } | Drag::CropEdge { .. } | Drag::CropMove { .. } => self.changed(),
+                Drag::OrderPath => {
+                    let path = std::mem::take(&mut self.order_path);
+                    self.order_stroke(&path);
+                }
+                Drag::Select { x: sx, y: sy } => {
+                    if let Some(pp) = pointer {
+                        let (x, y) = xf.inv(pp);
+                        let r = BBox::new(sx, sy, x, y);
+                        let ctrl = ui.input(|i| i.modifiers.command);
+                        if !ctrl {
+                            self.multi.clear();
+                        }
+                        for l in lines.iter().filter(|l| r.contains(l.bbox.cx(), l.bbox.cy())) {
+                            if !self.multi.contains(&l.id) {
+                                self.multi.push(l.id);
+                            }
+                        }
+                        self.sel = self.multi.first().copied();
+                    }
+                }
                 Drag::Move { id, .. } | Drag::Resize { id, .. } | Drag::Edge { id, .. } => {
                     let vb = self.page().map(|p| self.pr.page_vertical(p)).unwrap_or(self.pr.info.vertical);
                     if let Some(p) = self.page_mut() {
-                        crate::ocr::reading_order(&mut p.lines, vb);
+                        if !p.manual_order {
+                    crate::ocr::reading_order(&mut p.lines, vb);
+                }
                     }
                     self.crops.retain(|k, _| k.0 != id);
                     self.changed();
@@ -1223,10 +1536,23 @@ impl App {
                 ui.ctx().memory_mut(|m| m.surrender_focus(fid));
             }
             if let Some(pp) = pointer {
-                // Keep active box if clicking on its handle/edge; otherwise select clicked box
-                let keep_active = sel_rect.is_some_and(|r| corner_hit(r, pp).is_some() || edge_hit(r, pp).is_some());
-                if !keep_active {
-                    self.sel = lines.iter().rev().find(|l| xf.r(&l.bbox).expand(4.0).contains(pp)).map(|l| l.id);
+                let hit = lines.iter().rev().find(|l| xf.r(&l.bbox).expand(4.0).contains(pp)).map(|l| l.id);
+                let ctrl = ui.input(|i| i.modifiers.command);
+                if self.order_tool.is_some() {
+                    if let Some(id) = hit {
+                        self.order_click(id);
+                    }
+                } else if ctrl {
+                    if let Some(id) = hit {
+                        self.toggle_multi(id);
+                    }
+                } else {
+                    self.multi.clear();
+                    // Keep active box if clicking on its handle/edge; otherwise select clicked box
+                    let keep_active = sel_rect.is_some_and(|r| corner_hit(r, pp).is_some() || edge_hit(r, pp).is_some());
+                    if !keep_active {
+                        self.sel = hit;
+                    }
                 }
             }
         }
@@ -1272,7 +1598,9 @@ impl App {
                     }
                 }
             }
-            crate::ocr::reading_order(&mut p.lines, vb);
+            if !p.manual_order {
+                    crate::ocr::reading_order(&mut p.lines, vb);
+                }
             if p.status == PageStatus::New {
                 p.status = PageStatus::Read;
             }
@@ -1316,7 +1644,9 @@ impl App {
                 p.text(m, Align2::CENTER_CENTER, if vertical { "↙" } else { "↵" }, FontId::proportional(11.0), MUTED);
             }
             let map = |c: f32| start + (c - a) * lay.s;
-            draw_text_part(p, l, &lay.geo, (a, b), &map, axis, lay.size, vertical, font);
+            let lo = if j == 0 { f32::MIN } else { a };
+            let hi = if j + 1 == lay.segs.len() { f32::MAX } else { b };
+            draw_text_part(p, l, &lay.geo, (lo, hi), &map, axis, lay.size, vertical, font);
         }
     }
 }
@@ -1345,41 +1675,134 @@ pub struct LineGeo {
     pub centers: Vec<f32>,
     pub conf: Vec<Option<f32>>,
     pub em: f32,
+    /// True when the centres form full character squares rather than following cropped ink boxes.
+    pub grid: bool,
 }
 
 pub fn line_geo(l: &Line, page_em: Option<f32>) -> LineGeo {
     let plain: Vec<char> = l.plain().chars().collect();
     let n = plain.len();
     let (start, len) = if l.vertical { (l.bbox.y0, l.bbox.h()) } else { (l.bbox.x0, l.bbox.w()) };
-    let use_pos = n > 0 && l.chars.len() == n && l.plain() == l.ocr_text;
+    let slots = l.review_slots().filter(|s| s.len() == n && n > 0);
+    let use_pos = slots.is_some();
     let raw: Vec<f32> = (0..n)
-        .map(|k| {
-            if use_pos {
-                if let Some(cb) = l.chars[k].bbox {
-                    return if l.vertical { cb.cy() } else { cb.cx() };
+        .map(|k| match &slots {
+            Some(s) => match s[k].bbox {
+                Some(cb) => {
+                    if l.vertical {
+                        cb.cy()
+                    } else {
+                        cb.cx()
+                    }
                 }
-                start + len * l.chars[k].pos
-            } else {
-                start + len * (k as f32 + 0.5) / n as f32
-            }
+                None => start + len * s[k].pos,
+            },
+            None => start + len * (k as f32 + 0.5) / n as f32,
         })
         .collect();
-    let conf = (0..n).map(|k| if use_pos { Some(l.chars[k].p) } else { None }).collect();
+    let conf = (0..n).map(|k| slots.as_ref().map(|s| s[k].p)).collect();
     let own = if n > 0 { len / n as f32 } else { l.thickness() };
     // titles are set bigger than body text: keep their own spacing
-    let em = match page_em {
+    let base_em = match page_em {
         Some(e) if l.kind == LineKind::Body || (own > e * 0.8 && own < e * 1.25) => e,
         Some(_) if n >= 2 => own.min(len),
         _ => {
-            return LineGeo { centers: raw, conf, em: own.min(l.thickness() * 1.2).max(1.0) };
+            return LineGeo { centers: raw, conf, em: own.min(l.thickness() * 1.2).max(1.0), grid: false };
         }
     };
-    let offset = if use_pos {
-        raw.iter().enumerate().map(|(k, c)| c - em * (k as f32 + 0.5)).sum::<f32>() / n as f32
+    // !? !! ?! are set side by side in one square (縦中横), as the book prints them
+    let slot = bang_slots(&plain);
+    let squares = slot.last().map(|s| s + 1).unwrap_or(0).max(1);
+
+    // Fit the square grid between the first and last useful spotted characters. Punctuation and
+    // 一 often have ink-tight CharSpot boxes whose centres do not represent their full character
+    // squares, so neither may pull an endpoint away from the printed monospace grid.
+    let endpoints = slots.as_ref().and_then(|s| {
+        let useful = |k: usize| s[k].bbox.is_some() && reliable_grid_anchor(plain[k]);
+        let a = (0..n).find(|&k| useful(k))?;
+        let b = (0..n).rfind(|&k| useful(k))?;
+        (a < b && slot[b] > slot[a]).then_some((a, b))
+    });
+    let endpoint_fit = endpoints.and_then(|(a, b)| {
+        let pitch = (raw[b] - raw[a]) / (slot[b] - slot[a]) as f32;
+        (pitch.is_finite() && pitch > 1.0).then_some((a, pitch))
+    });
+    let em = endpoint_fit.map(|(_, pitch)| pitch).unwrap_or(base_em);
+    let offset = if let Some((a, pitch)) = endpoint_fit {
+        raw[a] - pitch * (slot[a] as f32 + 0.5)
+    } else if use_pos {
+        // With only one useful anchor, keep the page's pitch and use that character to fix the
+        // grid's offset. If every box is unreliable, their average is the best available estimate.
+        let s = slots.as_ref().unwrap();
+        let reliable: Vec<usize> = (0..n).filter(|&k| s[k].bbox.is_some() && reliable_grid_anchor(plain[k])).collect();
+        let count = if reliable.is_empty() { n } else { reliable.len() };
+        (0..n)
+            .filter(|k| reliable.is_empty() || reliable.contains(k))
+            .map(|k| raw[k] - em * (slot[k] as f32 + 0.5))
+            .sum::<f32>()
+            / count.max(1) as f32
     } else {
-        start + ((len - n as f32 * em) / 2.0).max(0.0)
+        start + ((len - squares as f32 * em) / 2.0).max(0.0)
     };
-    LineGeo { centers: (0..n).map(|k| offset + em * (k as f32 + 0.5)).collect(), conf, em }
+    LineGeo { centers: (0..n).map(|k| offset + em * (slot[k] as f32 + 0.5)).collect(), conf, em, grid: true }
+}
+
+fn is_bang(c: char) -> bool {
+    matches!(c, '!' | '?' | '！' | '？')
+}
+
+/// The square each character takes: a pair of !? shares one.
+pub fn bang_slots(chars: &[char]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut s = 0usize;
+    let mut k = 0;
+    while k < chars.len() {
+        out.push(s);
+        let pair = is_bang(chars[k]) && k + 1 < chars.len() && is_bang(chars[k + 1]) && !(k + 2 < chars.len() && is_bang(chars[k + 2]));
+        if pair {
+            out.push(s);
+            k += 1;
+        }
+        s += 1;
+        k += 1;
+    }
+    out
+}
+
+/// Safe image boundaries between visible characters. A boundary must be outside both
+/// CharSpot boxes and between their text centres; overlapping boxes or one multi-character
+/// OCR token therefore cannot be cut through. Missing boxes fall back to the centre gap.
+fn wrap_breaks(l: &Line, geo: &LineGeo) -> Vec<Option<f32>> {
+    let n = geo.centers.len();
+    let slots = l.review_slots().filter(|s| s.len() == n);
+    (0..=n)
+        .map(|e| {
+            if e == 0 || e == n {
+                return None;
+            }
+            if slots.as_ref().is_some_and(|s| s[e - 1].token == s[e].token) {
+                return None;
+            }
+            let previous = geo.centers[e - 1];
+            let next = geo.centers[e];
+            let mut lo = previous;
+            let mut hi = next;
+            if let Some(s) = &slots {
+                if let Some(b) = s[e - 1].bbox {
+                    lo = lo.max(if l.vertical { b.y1 } else { b.x1 });
+                }
+                if let Some(b) = s[e].bbox {
+                    hi = hi.min(if l.vertical { b.y0 } else { b.x0 });
+                }
+            }
+            // Equal centres belong to one printed square (for example !?).
+            if !lo.is_finite() || !hi.is_finite() || hi <= previous || lo > next || hi < lo {
+                return None;
+            }
+            let at = ((lo + hi) * 0.5).max(previous + f32::EPSILON).min(next);
+            (at > previous && at <= next).then_some(at)
+        })
+        .collect()
 }
 
 /// How a line is cut into columns at a given scale.
@@ -1399,36 +1822,36 @@ impl LineLayout {
         let geo = line_geo(l, page_em);
         let range = if l.vertical { (l.bbox.y0, l.bbox.y1) } else { (l.bbox.x0, l.bbox.x1) };
         let max_len = (room / s).max(geo.em * 2.0);
+        let n = geo.centers.len();
+        let full_end = if n > 0 { range.1.max(geo.centers[n - 1] + geo.em * 0.5) } else { range.1 };
         let mut segs = vec![];
-        if range.1 - range.0 <= max_len || geo.centers.len() < 2 {
-            segs.push(range);
+        if full_end - range.0 <= max_len || n < 2 {
+            segs.push((range.0, full_end));
         } else {
-            // cut between characters so every segment is strictly <= max_len
+            // Use as much of the available room as possible. Punctuation does not get a
+            // preferred break: any safe gap between character boxes is valid in Check mode.
+            let breaks = wrap_breaks(l, &geo);
             let mut a = range.0;
             let mut k = 0;
-            let n = geo.centers.len();
             while k < n {
-                let mut e = k;
-                while e < n {
-                    let next_end = if e + 1 >= n {
-                        range.1.max(geo.centers[n - 1] + geo.em * 0.5)
-                    } else {
-                        (geo.centers[e] + geo.centers[e + 1]) / 2.0
-                    };
-                    if next_end - a <= max_len {
-                        e += 1;
+                let mut first_safe = None;
+                let mut fitting = None;
+                for e in k + 1..n {
+                    let Some(b) = breaks[e].filter(|b| *b > a && *b < full_end) else { continue };
+                    first_safe.get_or_insert((e, b));
+                    if b - a <= max_len {
+                        fitting = Some((e, b));
                     } else {
                         break;
                     }
                 }
-                if e == k {
-                    e = k + 1;
-                }
-                let b = if e >= n { range.1.max(geo.centers[n - 1] + geo.em * 0.5) } else { (geo.centers[e - 1] + geo.centers[e]) / 2.0 };
+                // If no safe gap fits, use the first one rather than cutting through a box.
+                let Some((e, b)) = fitting.or(first_safe) else { break };
                 segs.push((a, b));
                 a = b;
                 k = e;
             }
+            segs.push((a, full_end));
         }
         // a tail of one or two characters stays with the column before it only if it still fits within max_len
         if segs.len() > 1 {
@@ -1458,9 +1881,11 @@ impl LineLayout {
 pub fn draw_text_part(p: &egui::Painter, l: &Line, geo: &LineGeo, range: (f32, f32), map: &dyn Fn(f32) -> f32, axis: f32, size: f32, vertical: bool, font: &FontId) {
     let an = Annotated::parse(&l.text);
     let n = an.chars.len().min(geo.centers.len());
-    let inside = |k: usize| geo.centers[k] >= range.0 && geo.centers[k] < range.1;
+    // f32::MIN / f32::MAX: the first / last column also takes what lies past the box's ends
+    let inside = |k: usize| (range.0 == f32::MIN || geo.centers[k] >= range.0) && (range.1 == f32::MAX || geo.centers[k] < range.1);
     if n == 0 {
-        let at = if vertical { Pos2::new(axis, map(range.0) + 20.0) } else { Pos2::new(map(range.0) + 20.0, axis) };
+        let r0 = if range.0 == f32::MIN { if l.vertical { l.bbox.y0 } else { l.bbox.x0 } } else { range.0 };
+        let at = if vertical { Pos2::new(axis, map(r0) + 20.0) } else { Pos2::new(map(r0) + 20.0, axis) };
         p.text(at, Align2::CENTER_CENTER, "—", FontId::proportional(14.0), MUTED);
         return;
     }
@@ -1471,10 +1896,26 @@ pub fn draw_text_part(p: &egui::Painter, l: &Line, geo: &LineGeo, range: (f32, f
         if geo.conf[k].is_some_and(|c| c < 0.8) {
             p.rect_filled(Rect::from_center_size(at, Vec2::splat(size * 1.05)), 3.0, col.gamma_multiply(0.22));
         }
-        if vertical {
-            vchar(p, at, an.chars[k], size, col, font);
-        } else {
-            p.text(at, Align2::CENTER_CENTER, an.chars[k], FontId::new(size, font.family.clone()), col);
+        // the second of a !? pair sharing this square was drawn with the first
+        if k > 0 && geo.centers[k] == geo.centers[k - 1] && is_bang(an.chars[k]) {
+            continue;
+        }
+        if vertical && k + 1 < n && geo.centers[k + 1] == geo.centers[k] && is_bang(an.chars[k]) && is_bang(an.chars[k + 1]) {
+            let half = |c: char| match c {
+                '！' => '!',
+                '？' => '?',
+                o => o,
+            };
+            let f = FontId::new(size * 0.72, font.family.clone());
+            hchar_visual(p, at - Vec2::new(size * 0.22, 0.0), half(an.chars[k]), f.size, col, font);
+            hchar_visual(p, at + Vec2::new(size * 0.22, 0.0), half(an.chars[k + 1]), f.size, col, font);
+            continue;
+        }
+        match (vertical, geo.grid) {
+            (true, true) => vchar_grid(p, at, an.chars[k], size, col, font),
+            (true, false) => vchar_visual(p, at, an.chars[k], size, col, font),
+            (false, true) => hchar_grid(p, at, an.chars[k], size, col, font),
+            (false, false) => hchar_visual(p, at, an.chars[k], size, col, font),
         }
     }
     for &(a, b) in &an.emph {
@@ -1533,5 +1974,149 @@ mod tests {
         assert_eq!(edge_hit(r, Pos2::new(109.0, 511.0)), Some(3));
         // Clicking 9 px away from top-left corner hits corner 0
         assert_eq!(corner_hit(r, Pos2::new(93.0, 94.0)), Some(0));
+    }
+
+    fn spotted_vertical(text: &str, boxes: &[(f32, f32)]) -> Line {
+        let mut line = Line::new(77, BBox::new(100.0, 0.0, 140.0, boxes.last().map(|b| b.1).unwrap_or(0.0)), true);
+        line.text = text.into();
+        line.ocr_text = text.into();
+        line.chars = text
+            .chars()
+            .zip(boxes)
+            .enumerate()
+            .map(|(k, (ch, b))| CharGuess {
+                ch: ch.to_string(),
+                p: 0.95,
+                pos: (k as f32 + 0.5) / boxes.len() as f32,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, b.0, 135.0, b.1)),
+            })
+            .collect();
+        line
+    }
+
+    #[test]
+    fn check_wrap_uses_available_space_instead_of_preferring_punctuation() {
+        let line = spotted_vertical("あ、いうえお", &[(0.0, 40.0), (40.0, 80.0), (80.0, 120.0), (120.0, 160.0), (160.0, 200.0), (200.0, 240.0)]);
+        let layout = LineLayout::new(&line, None, 1.0, 125.0);
+        assert_eq!(layout.segs.first().copied(), Some((0.0, 120.0)), "three characters fit; do not stop early after 、");
+        assert!(layout.segs.iter().all(|(a, b)| b - a <= 125.001));
+    }
+
+    #[test]
+    fn check_wrap_never_cuts_through_charspot_boxes() {
+        let boxes = [(0.0, 45.0), (40.0, 85.0), (90.0, 130.0), (135.0, 170.0), (175.0, 200.0)];
+        let line = spotted_vertical("あいうえお", &boxes);
+        let layout = LineLayout::new(&line, None, 1.0, 100.0);
+        assert_eq!(layout.segs.first().copied(), Some((0.0, 87.5)), "the overlapping first pair stays together");
+        for &(_, b) in layout.segs.iter().take(layout.segs.len() - 1) {
+            for &(y0, y1) in &boxes {
+                assert!(b <= y0 + 0.001 || b >= y1 - 0.001, "break {b} cuts box {y0}..{y1}");
+            }
+        }
+    }
+
+    #[test]
+    fn corrected_dash_pairs_wrap_outside_the_original_measured_span() {
+        let mut line = Line::new(35, BBox::new(100.0, 0.0, 140.0, 280.0), true);
+        line.ocr_text = "あ―いうえお".into();
+        line.text = "あ――いうえお".into();
+        line.chars = vec![
+            CharGuess { ch: "あ".into(), p: 0.9, pos: 0.05, alts: vec![], bbox: Some(BBox::new(105.0, 0.0, 135.0, 40.0)) },
+            CharGuess { ch: "―".into(), p: 0.6, pos: 0.2, alts: vec![], bbox: Some(BBox::new(105.0, 40.0, 135.0, 120.0)) },
+            CharGuess { ch: "い".into(), p: 0.9, pos: 0.35, alts: vec![], bbox: Some(BBox::new(105.0, 120.0, 135.0, 160.0)) },
+            CharGuess { ch: "う".into(), p: 0.9, pos: 0.5, alts: vec![], bbox: Some(BBox::new(105.0, 160.0, 135.0, 200.0)) },
+            CharGuess { ch: "え".into(), p: 0.9, pos: 0.65, alts: vec![], bbox: Some(BBox::new(105.0, 200.0, 135.0, 240.0)) },
+            CharGuess { ch: "お".into(), p: 0.9, pos: 0.8, alts: vec![], bbox: Some(BBox::new(105.0, 240.0, 135.0, 280.0)) },
+        ];
+        let geo = line_geo(&line, Some(40.0));
+        let breaks = wrap_breaks(&line, &geo);
+        assert_eq!(breaks[1], Some(40.0), "the boundary before the pair stays outside the measured ink");
+        assert_eq!(breaks[2], None, "never cut through the original two-dash token");
+        assert_eq!(breaks[3], Some(120.0), "the boundary after the pair stays outside the measured ink");
+        assert_eq!(line.text, "あ――いうえお");
+        assert_eq!(line.ocr_text, "あ―いうえお");
+    }
+
+    #[test]
+    fn square_grid_is_anchored_to_first_and_last_charspot_boxes() {
+        let text = "あいうえ";
+        let centres = [30.0, 80.0, 140.0, 190.0];
+        let mut line = Line::new(1, BBox::new(100.0, 0.0, 140.0, 220.0), true);
+        line.text = text.into();
+        line.ocr_text = text.into();
+        line.chars = text
+            .chars()
+            .enumerate()
+            .map(|(k, ch)| CharGuess {
+                ch: ch.to_string(),
+                p: 0.95,
+                pos: centres[k] / 220.0,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, centres[k] - 10.0, 135.0, centres[k] + 10.0)),
+            })
+            .collect();
+
+        let geo = line_geo(&line, Some(40.0));
+        assert!((geo.centers[0] - 30.0).abs() < 0.001);
+        assert!((geo.centers[3] - 190.0).abs() < 0.001);
+        assert!((geo.em - 160.0 / 3.0).abs() < 0.001);
+        assert!((geo.centers[1] - (30.0 + 160.0 / 3.0)).abs() < 0.001);
+    }
+
+    #[test]
+    fn square_grid_skips_punctuation_and_ichi_at_both_ends() {
+        let text = "「一あいう。」";
+        // The outer boxes are deliberately ink-tight and off-centre. あ and う are the only
+        // dependable endpoints: 40 px apart per character, on a grid starting at page y = 0.
+        let centres = [3.0, 47.0, 100.0, 140.0, 180.0, 227.0, 269.0];
+        let halves = [2.0, 2.0, 15.0, 12.0, 14.0, 3.0, 2.0];
+        let mut line = Line::new(2, BBox::new(100.0, 0.0, 140.0, 280.0), true);
+        line.text = text.into();
+        line.ocr_text = text.into();
+        line.chars = text
+            .chars()
+            .enumerate()
+            .map(|(k, ch)| CharGuess {
+                ch: ch.to_string(),
+                p: 0.95,
+                pos: centres[k] / 280.0,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, centres[k] - halves[k], 135.0, centres[k] + halves[k])),
+            })
+            .collect();
+
+        let geo = line_geo(&line, Some(55.0));
+        assert!(geo.grid);
+        assert!((geo.em - 40.0).abs() < 0.001, "pitch must come from あ and う, not the outer ink");
+        for (k, wanted) in [20.0, 60.0, 100.0, 140.0, 180.0, 220.0, 260.0].into_iter().enumerate() {
+            assert!((geo.centers[k] - wanted).abs() < 0.001, "character {k} did not return to its monospace square");
+        }
+    }
+
+    #[test]
+    fn one_reliable_character_still_fixes_the_grid_offset() {
+        let text = "。一あ";
+        let centres = [4.0, 48.0, 100.0];
+        let mut line = Line::new(3, BBox::new(100.0, 0.0, 140.0, 120.0), true);
+        line.text = text.into();
+        line.ocr_text = text.into();
+        line.chars = text
+            .chars()
+            .enumerate()
+            .map(|(k, ch)| CharGuess {
+                ch: ch.to_string(),
+                p: 0.95,
+                pos: centres[k] / 120.0,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, centres[k] - 3.0, 135.0, centres[k] + 3.0)),
+            })
+            .collect();
+
+        let geo = line_geo(&line, Some(40.0));
+        assert!((geo.em - 40.0).abs() < 0.001);
+        assert!((geo.centers[0] - 20.0).abs() < 0.001);
+        assert!((geo.centers[1] - 60.0).abs() < 0.001);
+        assert!((geo.centers[2] - 100.0).abs() < 0.001);
     }
 }

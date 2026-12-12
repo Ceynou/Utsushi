@@ -53,6 +53,8 @@ pub enum LineKind {
     Body,
     Heading,
     Subheading,
+    /// The author's name or the kind of work set beside a title (さがら総　書き下ろし小説).
+    Byline,
     Ruby,
     Caption,
     PageNumber,
@@ -61,7 +63,7 @@ pub enum LineKind {
 }
 
 impl LineKind {
-    pub const ALL: [LineKind; 8] = [
+    pub const ALL: [LineKind; 9] = [
         LineKind::Body,
         LineKind::Heading,
         LineKind::Subheading,
@@ -70,12 +72,14 @@ impl LineKind {
         LineKind::PageNumber,
         LineKind::RunningHead,
         LineKind::Ignore,
+        LineKind::Byline,
     ];
     pub fn label(self) -> &'static str {
         match self {
             LineKind::Body => "Body text",
             LineKind::Heading => "Chapter title",
             LineKind::Subheading => "Section title",
+            LineKind::Byline => "Author / credit (著者・書き下ろし)",
             LineKind::Ruby => "Furigana (ruby)",
             LineKind::Caption => "Caption / note",
             LineKind::PageNumber => "Page number",
@@ -88,6 +92,7 @@ impl LineKind {
             LineKind::Body => "本文",
             LineKind::Heading => "見出",
             LineKind::Subheading => "小見",
+            LineKind::Byline => "著",
             LineKind::Ruby => "ルビ",
             LineKind::Caption => "注",
             LineKind::PageNumber => "ノ",
@@ -97,13 +102,14 @@ impl LineKind {
     }
     /// Does this kind end up as text in the book?
     pub fn in_book(self) -> bool {
-        matches!(self, LineKind::Body | LineKind::Heading | LineKind::Subheading | LineKind::Caption)
+        matches!(self, LineKind::Body | LineKind::Heading | LineKind::Subheading | LineKind::Caption | LineKind::Byline)
     }
     pub fn color(self) -> [u8; 3] {
         match self {
             LineKind::Body => [80, 160, 255],
             LineKind::Heading => [235, 120, 220],
             LineKind::Subheading => [200, 140, 255],
+            LineKind::Byline => [255, 150, 120],
             LineKind::Ruby => [255, 200, 70],
             LineKind::Caption => [110, 220, 200],
             LineKind::PageNumber => [150, 150, 150],
@@ -184,9 +190,206 @@ impl Line {
             self.bbox.h()
         }
     }
+    /// The reader's guess behind each visible character. A guess can cover several characters
+    /// (――, !?): each gets its share of its place. None once the text no longer matches.
+    /// Editing operations use this exact form so a reader guess can never be applied to the wrong character.
+    pub fn char_slots(&self) -> Option<Vec<Slot>> {
+        (self.plain() == self.ocr_text).then(|| self.reader_slots()).flatten()
+    }
+
+    /// The reader's boxes before any corrections were typed.
+    fn reader_slots(&self) -> Option<Vec<Slot>> {
+        if self.chars.is_empty() {
+            return None;
+        }
+        let joined: String = self.chars.iter().map(|c| c.ch.as_str()).collect();
+        if joined != self.ocr_text {
+            return None;
+        }
+        let n = joined.chars().count().max(1) as f32;
+        let mut out = vec![];
+        for (t, c) in self.chars.iter().enumerate() {
+            let m = c.ch.chars().count();
+            for j in 0..m {
+                let share = |a: f32, b: f32| (a + (b - a) * j as f32 / m as f32, a + (b - a) * (j + 1) as f32 / m as f32);
+                let bbox = c.bbox.map(|b| {
+                    if self.vertical {
+                        let (y0, y1) = share(b.y0, b.y1);
+                        BBox::new(b.x0, y0, b.x1, y1)
+                    } else {
+                        let (x0, x1) = share(b.x0, b.x1);
+                        BBox::new(x0, b.y0, x1, b.y1)
+                    }
+                });
+                let pos = c.pos + (j as f32 - (m as f32 - 1.0) / 2.0) / n;
+                out.push(Slot { token: t, first: j == 0, pos, bbox, p: c.p });
+            }
+        }
+        Some(out)
+    }
+
+    /// Boxes for showing and checking the corrected text. Matching and replaced characters retain
+    /// the box of the glyph that was actually read; inserted characters normally have no box.
+    /// When one elongated dash or ellipsis box is corrected into several of the same character,
+    /// its measured span is shared between them. Confidence is cleared on an edited line, just as
+    /// `min_conf` does, while the geometry remains available for alignment and safe wrapping.
+    pub fn review_slots(&self) -> Option<Vec<Slot>> {
+        let current = self.plain();
+        if current == self.ocr_text {
+            return self.reader_slots();
+        }
+        let old = self.reader_slots()?;
+        let old_text: Vec<char> = self.ocr_text.chars().collect();
+        let new_text: Vec<char> = current.chars().collect();
+        if old.len() != old_text.len() {
+            return None;
+        }
+        let mapping = align_correction(&old_text, &new_text);
+        let mut inserted = 0usize;
+        let mut out: Vec<Slot> = mapping
+            .iter()
+            .map(|m| {
+                if let Some(k) = m {
+                    Slot { p: 1.0, ..old[*k] }
+                } else {
+                    let token = self.chars.len() + inserted;
+                    inserted += 1;
+                    Slot { token, first: true, pos: 0.0, bbox: None, p: 1.0 }
+                }
+            })
+            .collect();
+
+        // Give an inserted run a position between its measured neighbours. This is only a fallback:
+        // square-grid fitting uses measured endpoints whenever they are available.
+        let mut a = 0usize;
+        while a < out.len() {
+            if mapping[a].is_some() {
+                a += 1;
+                continue;
+            }
+            let b = (a..out.len()).find(|&k| mapping[k].is_some()).unwrap_or(out.len());
+            let before = if a > 0 { out[a - 1].pos } else { 0.0 };
+            let after = if b < out.len() { out[b].pos } else { 1.0 };
+            for k in a..b {
+                out[k].pos = before + (after - before) * (k - a + 1) as f32 / (b - a + 1) as f32;
+            }
+            a = b;
+        }
+
+        // A single OCR token often covers two printed dashes or dots even when its recognised text
+        // contains only one. Split that existing measurement; never widen it or manufacture a box
+        // for an ordinary inserted character such as the invisible 一 in the person's book.
+        let typical = self.length_along() / old_text.len().max(1) as f32;
+        let mut a = 0usize;
+        while a < out.len() {
+            let c = new_text[a];
+            let elongated = matches!(c, '―' | '—' | '–' | 'ー' | '─' | '…');
+            let b = if elongated { (a..out.len()).find(|&k| new_text[k] != c).unwrap_or(out.len()) } else { a + 1 };
+            let mapped: Vec<usize> = (a..b).filter_map(|k| mapping[k]).collect();
+            if elongated && b - a > 1 && mapped.len() == 1 {
+                if let Some(box0) = old[mapped[0]].bbox {
+                    let span = if self.vertical { box0.h() } else { box0.w() };
+                    if span >= typical * 1.35 {
+                        for k in a..b {
+                            let j = k - a;
+                            let m = b - a;
+                            out[k].token = old[mapped[0]].token;
+                            out[k].bbox = Some(if self.vertical {
+                                let y0 = box0.y0 + box0.h() * j as f32 / m as f32;
+                                let y1 = box0.y0 + box0.h() * (j + 1) as f32 / m as f32;
+                                BBox::new(box0.x0, y0, box0.x1, y1)
+                            } else {
+                                let x0 = box0.x0 + box0.w() * j as f32 / m as f32;
+                                let x1 = box0.x0 + box0.w() * (j + 1) as f32 / m as f32;
+                                BBox::new(x0, box0.y0, x1, box0.y1)
+                            });
+                        }
+                    }
+                }
+            }
+            a = b;
+        }
+        Some(out)
+    }
+
+    /// The first visible character of guess `t` and how many characters it covers.
+    pub fn token_span(&self, t: usize) -> (usize, usize) {
+        let start = self.chars[..t.min(self.chars.len())].iter().map(|c| c.ch.chars().count()).sum();
+        (start, self.chars.get(t).map(|c| c.ch.chars().count()).unwrap_or(0))
+    }
     pub fn ruby_checked(&self, start: usize, reading: &str) -> bool {
         self.ruby_ok.iter().any(|(a, r)| *a == start && r == reading)
     }
+}
+
+/// One visible character as the reader saw it (see `Line::char_slots`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Slot {
+    /// Which of the reader's guesses it comes from.
+    pub token: usize,
+    /// The first character of that guess.
+    pub first: bool,
+    pub pos: f32,
+    pub bbox: Option<BBox>,
+    pub p: f32,
+}
+
+/// Map each corrected character to the OCR character in the same place, or None for an insertion.
+/// A replacement costs the same as one insertion or deletion, so unchanged neighbours win over a
+/// shifted mapping. The diagonal-first tie break keeps substitutions instead of deleting and
+/// reinserting a whole line. This is display geometry only: `text` and `ocr_text` are never changed.
+fn align_correction(old: &[char], new: &[char]) -> Vec<Option<usize>> {
+    let w = new.len() + 1;
+    let mut cost = vec![u32::MAX / 4; (old.len() + 1) * w];
+    let mut operation = vec![u8::MAX; cost.len()];
+    cost[0] = 0;
+    for i in 0..=old.len() {
+        for j in 0..=new.len() {
+            if i == 0 && j == 0 {
+                continue;
+            }
+            let mut best = u32::MAX / 4;
+            let mut op = u8::MAX;
+            if i > 0 && j > 0 {
+                let v = cost[(i - 1) * w + j - 1] + if old[i - 1] == new[j - 1] { 0 } else { 2 };
+                if v < best {
+                    best = v;
+                    op = 0; // matching or replacement
+                }
+            }
+            if i > 0 {
+                let v = cost[(i - 1) * w + j] + 2;
+                if v < best {
+                    best = v;
+                    op = 1; // deleted OCR character
+                }
+            }
+            if j > 0 {
+                let v = cost[i * w + j - 1] + 2;
+                if v < best {
+                    best = v;
+                    op = 2; // inserted corrected character
+                }
+            }
+            cost[i * w + j] = best;
+            operation[i * w + j] = op;
+        }
+    }
+    let mut out = vec![None; new.len()];
+    let (mut i, mut j) = (old.len(), new.len());
+    while i > 0 || j > 0 {
+        match operation[i * w + j] {
+            0 => {
+                out[j - 1] = Some(i - 1);
+                i -= 1;
+                j -= 1;
+            }
+            1 => i -= 1,
+            2 => j -= 1,
+            _ => break, // only reachable for two empty strings
+        }
+    }
+    out
 }
 
 /// Whether most text on a page runs top to bottom, judged from its lines (None: no lines).
@@ -227,6 +430,8 @@ pub enum PageRole {
     /// A picture that opens a chapter (中扉): the chapter starts on it.
     ChapterOpener,
     Illustration,
+    /// A comic (manga) page: kept as a picture, its speech bubbles are not book text.
+    Comic,
     /// The afterword (あとがき・解説): starts its own section.
     Afterword,
     /// The whole dust jacket or a wide spread (全面カバー), kept as a picture.
@@ -239,7 +444,7 @@ pub enum PageRole {
 }
 
 impl PageRole {
-    pub const ALL: [PageRole; 14] = [
+    pub const ALL: [PageRole; 15] = [
         PageRole::Text,
         PageRole::Cover,
         PageRole::Frontispiece,
@@ -248,6 +453,7 @@ impl PageRole {
         PageRole::Contents,
         PageRole::ChapterOpener,
         PageRole::Illustration,
+        PageRole::Comic,
         PageRole::Afterword,
         PageRole::Jacket,
         PageRole::Colophon,
@@ -265,6 +471,7 @@ impl PageRole {
             PageRole::Contents => "Contents (目次, names the chapters)",
             PageRole::ChapterOpener => "Chapter opening picture (中扉)",
             PageRole::Illustration => "Illustration (挿絵, picture)",
+            PageRole::Comic => "Comic page (漫画, picture)",
             PageRole::Afterword => "Afterword (あとがき)",
             PageRole::Jacket => "Full jacket / wide spread (全面カバー)",
             PageRole::Colophon => "Colophon (奥付)",
@@ -283,6 +490,7 @@ impl PageRole {
             PageRole::Contents => "contents",
             PageRole::ChapterOpener => "中扉",
             PageRole::Illustration => "picture",
+            PageRole::Comic => "漫画",
             PageRole::Afterword => "afterword",
             PageRole::Jacket => "jacket",
             PageRole::Colophon => "colophon",
@@ -370,11 +578,20 @@ pub struct Page {
     pub role_by_person: bool,
     #[serde(default)]
     pub stats: Option<PageStats>,
+    /// The person set the reading order: automatic sorting leaves it alone.
+    #[serde(default)]
+    pub manual_order: bool,
+    /// The page's type came from the automatic guess (so a later guess may change it).
+    #[serde(default)]
+    pub role_guessed: bool,
+    /// The part of the page kept when it goes into the book as a picture (0..1 of the page).
+    #[serde(default)]
+    pub crop: Option<BBox>,
 }
 
 impl Page {
     pub fn new(id: u64, source: PageSource) -> Self {
-        Page { id, source, role: PageRole::Text, lines: vec![], status: PageStatus::New, size: None, folio: String::new(), role_by_person: false, stats: None }
+        Page { id, source, role: PageRole::Text, lines: vec![], status: PageStatus::New, size: None, folio: String::new(), role_by_person: false, stats: None, manual_order: false, role_guessed: false, crop: None }
     }
     pub fn unchecked_lines(&self) -> usize {
         self.lines.iter().filter(|l| l.kind.in_book() && !l.verified).count()
@@ -612,6 +829,109 @@ pub enum ParaSpacing {
     Line,
 }
 
+/// The Dublin Core field used for an additional piece of book metadata.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MetadataProperty {
+    Title,
+    Creator,
+    Subject,
+    Description,
+    Publisher,
+    #[default]
+    Contributor,
+    Date,
+    Type,
+    Format,
+    Identifier,
+    Source,
+    Language,
+    Relation,
+    Coverage,
+    Rights,
+}
+
+impl MetadataProperty {
+    pub const ALL: [MetadataProperty; 15] = [
+        MetadataProperty::Title,
+        MetadataProperty::Creator,
+        MetadataProperty::Subject,
+        MetadataProperty::Description,
+        MetadataProperty::Publisher,
+        MetadataProperty::Contributor,
+        MetadataProperty::Date,
+        MetadataProperty::Type,
+        MetadataProperty::Format,
+        MetadataProperty::Identifier,
+        MetadataProperty::Source,
+        MetadataProperty::Language,
+        MetadataProperty::Relation,
+        MetadataProperty::Coverage,
+        MetadataProperty::Rights,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MetadataProperty::Title => "Title",
+            MetadataProperty::Creator => "Creator",
+            MetadataProperty::Subject => "Subject",
+            MetadataProperty::Description => "Description",
+            MetadataProperty::Publisher => "Publisher",
+            MetadataProperty::Contributor => "Contributor / credit",
+            MetadataProperty::Date => "Date",
+            MetadataProperty::Type => "Type",
+            MetadataProperty::Format => "Format",
+            MetadataProperty::Identifier => "Identifier",
+            MetadataProperty::Source => "Source",
+            MetadataProperty::Language => "Language",
+            MetadataProperty::Relation => "Relation",
+            MetadataProperty::Coverage => "Coverage",
+            MetadataProperty::Rights => "Rights",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            MetadataProperty::Title => "title",
+            MetadataProperty::Creator => "creator",
+            MetadataProperty::Subject => "subject",
+            MetadataProperty::Description => "description",
+            MetadataProperty::Publisher => "publisher",
+            MetadataProperty::Contributor => "contributor",
+            MetadataProperty::Date => "date",
+            MetadataProperty::Type => "type",
+            MetadataProperty::Format => "format",
+            MetadataProperty::Identifier => "identifier",
+            MetadataProperty::Source => "source",
+            MetadataProperty::Language => "language",
+            MetadataProperty::Relation => "relation",
+            MetadataProperty::Coverage => "coverage",
+            MetadataProperty::Rights => "rights",
+        }
+    }
+
+    pub fn takes_role(self) -> bool {
+        matches!(self, MetadataProperty::Creator | MetadataProperty::Contributor)
+    }
+}
+
+/// One editable metadata row. `name` is for the person organising the project; the EPUB
+/// property and optional MARC relator role give it its standard meaning in the package.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct MetadataField {
+    pub name: String,
+    pub value: String,
+    pub property: MetadataProperty,
+    /// MARC relator such as `ill` (illustrator), `art` (artist), `edt` (editor) or `trl`.
+    pub role: String,
+}
+
+impl MetadataField {
+    pub fn new(name: &str, property: MetadataProperty, role: &str) -> Self {
+        MetadataField { name: name.into(), value: String::new(), property, role: role.into() }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct BookInfo {
@@ -637,6 +957,11 @@ pub struct BookInfo {
     pub keep_emphasis: bool,
     pub image_quality: u8,
     pub image_max: u32,
+    /// Pictures as lossless PNG files instead of JPEG.
+    pub lossless_images: bool,
+    /// Pictures as JPEG XL: JPEG scans repacked without loss, the rest encoded from pixels
+    /// (losslessly when `lossless_images`).
+    pub jxl_images: bool,
     /// Imprint (レーベル), e.g. ○○文庫.
     pub label: String,
     /// When this edition is published (発行日).
@@ -655,6 +980,10 @@ pub struct BookInfo {
     pub split_spoken: bool,
     /// Lines placed lower than the rest (signatures, dates) keep their place: right-aligned or indented.
     pub keep_placement: bool,
+    /// Additional Dublin Core metadata. The two blank credit rows are included by default.
+    pub extra_metadata: Vec<MetadataField>,
+    /// Per-book CSS appended after the safe publisher-style defaults in EPUB and HTML export.
+    pub custom_css: String,
 }
 
 impl Default for BookInfo {
@@ -680,6 +1009,8 @@ impl Default for BookInfo {
             keep_emphasis: true,
             image_quality: 88,
             image_max: 2400,
+            lossless_images: false,
+            jxl_images: false,
             label: String::new(),
             release_date: String::new(),
             copyright: String::new(),
@@ -690,7 +1021,33 @@ impl Default for BookInfo {
             tidy_text: true,
             split_spoken: true,
             keep_placement: true,
+            extra_metadata: vec![
+                MetadataField::new("Cover artist", MetadataProperty::Contributor, "art"),
+                MetadataField::new("Illustrator", MetadataProperty::Contributor, "ill"),
+            ],
+            custom_css: String::new(),
         }
+    }
+}
+
+impl BookInfo {
+    /// Copy bibliographic details for another volume in a series. Output choices, custom CSS
+    /// and the unique identifier stay with this project so two books never share an EPUB id.
+    pub fn copy_metadata_from(&mut self, other: &BookInfo) {
+        self.title = other.title.clone();
+        self.title_kana = other.title_kana.clone();
+        self.author = other.author.clone();
+        self.author_kana = other.author_kana.clone();
+        self.publisher = other.publisher.clone();
+        self.language = other.language.clone();
+        self.colophon_note = other.colophon_note.clone();
+        self.label = other.label.clone();
+        self.release_date = other.release_date.clone();
+        self.copyright = other.copyright.clone();
+        self.original_edition = other.original_edition.clone();
+        self.publish_person = other.publish_person.clone();
+        self.caution_text = other.caution_text.clone();
+        self.extra_metadata = other.extra_metadata.clone();
     }
 }
 
@@ -712,6 +1069,28 @@ impl Default for Project {
     }
 }
 
+/// Find a missing scan next to the saved project, returning true only when a real file was found.
+/// This covers moving `book.pdf` and `book.utsushi.json` together without silently searching
+/// unrelated folders or substituting a different name.
+fn relocate_source(source: &mut PageSource, project_dir: &std::path::Path) -> bool {
+    let path = match source {
+        PageSource::File(p) | PageSource::Pdf { file: p, .. } | PageSource::Zip { archive: p, .. } => p,
+        PageSource::Part { of, .. } => return relocate_source(of, project_dir),
+        PageSource::Sample(_) => return false,
+    };
+    if path.exists() {
+        return false;
+    }
+    let relative = (!path.is_absolute()).then(|| project_dir.join(&*path)).filter(|p| p.is_file());
+    let sibling = path.file_name().map(|name| project_dir.join(name)).filter(|p| p.is_file());
+    if let Some(found) = relative.or(sibling) {
+        *path = found;
+        true
+    } else {
+        false
+    }
+}
+
 impl Project {
     pub fn new_id(&mut self) -> u64 {
         let id = self.next_id;
@@ -720,7 +1099,12 @@ impl Project {
     }
     pub fn load(path: &std::path::Path) -> anyhow::Result<Project> {
         let s = std::fs::read_to_string(path)?;
-        let p: Project = serde_json::from_str(&s)?;
+        let mut p: Project = serde_json::from_str(&s)?;
+        if let Some(dir) = path.parent() {
+            for page in &mut p.pages {
+                relocate_source(&mut page.source, dir);
+            }
+        }
         Ok(p)
     }
     pub fn save(&self, path: &std::path::Path) -> anyhow::Result<()> {
@@ -728,6 +1112,23 @@ impl Project {
         std::fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+    /// Sort again the reading order of every page whose order the person didn't set.
+    /// Returns how many pages changed.
+    pub fn resort_auto_pages(&mut self) -> usize {
+        let mut fixed = 0;
+        for i in 0..self.pages.len() {
+            if self.pages[i].manual_order || self.pages[i].lines.is_empty() {
+                continue;
+            }
+            let vb = self.page_vertical(&self.pages[i]);
+            let before: Vec<u64> = self.pages[i].lines.iter().map(|l| l.id).collect();
+            crate::ocr::reading_order(&mut self.pages[i].lines, vb);
+            if self.pages[i].lines.iter().map(|l| l.id).ne(before) {
+                fixed += 1;
+            }
+        }
+        fixed
     }
     /// Whether the text on a page runs top to bottom: its lines decide, then the setting,
     /// then the book's own direction.
@@ -1042,5 +1443,139 @@ mod tests {
         let a = Annotated::parse("私の｜鼓膜《こ・まく》に《《強調》》");
         assert_eq!(a.render(), "私の｜鼓膜《こ・まく》に《《強調》》");
         assert_eq!(reading_parts("こ・まく", 2), Some(vec!["こ".to_string(), "まく".to_string()]));
+    }
+
+    #[test]
+    fn corrected_text_reuses_only_the_matching_ocr_boxes() {
+        // The exact correction in the person's booklet 3: the first 一 is invisible in the print,
+        // and the lower strokes of 二 and 三 are deliberately absent. The corrected text is truth.
+        let ocr = "足、一足、一足";
+        let corrected = "　一足、二足、三足";
+        let mut line = Line::new(164, BBox::new(100.0, 0.0, 140.0, 280.0), true);
+        line.ocr_text = ocr.into();
+        line.text = corrected.into();
+        line.chars = ocr
+            .chars()
+            .enumerate()
+            .map(|(k, ch)| CharGuess {
+                ch: ch.to_string(),
+                p: if k == 5 { 0.51 } else { 0.99 },
+                pos: (k as f32 + 0.5) / 7.0,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, k as f32 * 40.0 + 5.0, 135.0, k as f32 * 40.0 + 35.0)),
+            })
+            .collect();
+
+        assert!(line.char_slots().is_none(), "guess editing still requires an exact OCR match");
+        let slots = line.review_slots().unwrap();
+        assert_eq!(slots.len(), corrected.chars().count());
+        assert_eq!(slots[0].bbox, None, "the inserted full-width space has no invented detection");
+        assert_eq!(slots[1].bbox, None, "the invisible inserted 一 has no invented detection");
+        for k in 2..slots.len() {
+            assert_eq!(slots[k].token, k - 2, "each later glyph keeps its own OCR position");
+            assert_eq!(slots[k].bbox.unwrap().cy(), (k - 2) as f32 * 40.0 + 20.0);
+            assert_eq!(slots[k].p, 1.0, "old OCR doubt does not mark a corrected character");
+        }
+        assert_eq!(corrected.chars().nth(4), Some('二'));
+        assert_eq!(corrected.chars().nth(7), Some('三'));
+    }
+
+    #[test]
+    fn all_four_completed_books_keep_geometry_after_their_corrections() {
+        let root = std::path::PathBuf::from("/home/user/Downloads/Mangas/pdf_transcription");
+        let mut books = 0;
+        let mut corrected = 0;
+        for n in [14, 15, 16, 17] {
+            let path = root.join(format!("{n}.utsushi.json"));
+            if !path.exists() {
+                continue;
+            }
+            let project = Project::load(&path).unwrap();
+            books += 1;
+            for line in project.pages.iter().flat_map(|p| &p.lines).filter(|l| !l.chars.is_empty() && l.plain() != l.ocr_text) {
+                let text = line.text.clone();
+                let ocr = line.ocr_text.clone();
+                let slots = line.review_slots().unwrap_or_else(|| panic!("no corrected geometry for book {n}, line {}", line.id));
+                assert_eq!(slots.len(), line.plain().chars().count(), "book {n}, line {}", line.id);
+                if line.chars.iter().any(|c| c.bbox.is_some()) {
+                    assert!(slots.iter().any(|s| s.bbox.is_some()), "book {n}, line {} lost every measured box", line.id);
+                }
+                assert_eq!(line.text, text);
+                assert_eq!(line.ocr_text, ocr);
+                corrected += 1;
+            }
+        }
+        if books == 4 {
+            assert_eq!(corrected, 99, "the four finished books are the regression baseline");
+        }
+    }
+
+    #[test]
+    fn expanded_dashes_share_an_existing_two_cell_box() {
+        let mut line = Line::new(35, BBox::new(100.0, 0.0, 140.0, 240.0), true);
+        line.ocr_text = "あ―いうえお".into();
+        line.text = "あ――いうえお".into();
+        line.chars = "あ―いうえお"
+            .chars()
+            .enumerate()
+            .map(|(k, ch)| CharGuess {
+                ch: ch.to_string(),
+                p: 0.9,
+                pos: (k as f32 + 0.5) / 6.0,
+                alts: vec![],
+                bbox: Some(if k == 1 { BBox::new(105.0, 40.0, 135.0, 120.0) } else { BBox::new(105.0, k as f32 * 40.0, 135.0, (k + 1) as f32 * 40.0) }),
+            })
+            .collect();
+        // Correct the box positions to the actual six old character cells (the dash occupies two).
+        for (k, c) in line.chars.iter_mut().enumerate().filter(|(k, _)| *k > 1) {
+            let y = (k + 1) as f32 * 40.0;
+            c.bbox = Some(BBox::new(105.0, y, 135.0, y + 40.0));
+        }
+        let slots = line.review_slots().unwrap();
+        assert_eq!(slots.len(), 7);
+        assert_eq!(slots[1].bbox.unwrap().y0, 40.0);
+        assert_eq!(slots[1].bbox.unwrap().y1, 80.0);
+        assert_eq!(slots[2].bbox.unwrap().y0, 80.0);
+        assert_eq!(slots[2].bbox.unwrap().y1, 120.0);
+        assert_eq!(slots[3].bbox.unwrap().cy(), 140.0, "the following character is not shifted onto the dash");
+    }
+
+    #[test]
+    fn moved_scan_is_found_beside_its_project() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut source = PageSource::Part {
+            of: Box::new(PageSource::Pdf { file: std::path::PathBuf::from("/a/folder/that/is/not/here/Cargo.toml"), page: 1 }),
+            rect: BBox::new(0.0, 0.0, 0.5, 1.0),
+            label: "left".into(),
+        };
+        assert!(relocate_source(&mut source, &dir));
+        let PageSource::Part { of, .. } = source else { unreachable!() };
+        let PageSource::Pdf { file, .. } = *of else { unreachable!() };
+        assert_eq!(file, dir.join("Cargo.toml"));
+        assert!(!relocate_source(&mut PageSource::Pdf { file, page: 1 }, &dir), "an existing path is left alone");
+    }
+
+    #[test]
+    fn metadata_has_editable_credit_defaults_and_copy_keeps_identity_and_style() {
+        let mut source = BookInfo::default();
+        assert_eq!(source.extra_metadata.len(), 2);
+        assert_eq!(source.extra_metadata[0].name, "Cover artist");
+        assert_eq!(source.extra_metadata[1].role, "ill");
+        source.title = "Series, volume two".into();
+        source.author = "Author".into();
+        source.identifier = "source-unique-id".into();
+        source.custom_css = "p { color: red; }".into();
+        source.extra_metadata[0].value = "Cover Artist".into();
+
+        let mut destination = BookInfo::default();
+        destination.identifier = "destination-unique-id".into();
+        destination.vertical = false;
+        destination.copy_metadata_from(&source);
+        assert_eq!(destination.title, "Series, volume two");
+        assert_eq!(destination.author, "Author");
+        assert_eq!(destination.extra_metadata[0].value, "Cover Artist");
+        assert_eq!(destination.identifier, "destination-unique-id");
+        assert!(destination.custom_css.is_empty());
+        assert!(!destination.vertical);
     }
 }

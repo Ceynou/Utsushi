@@ -9,7 +9,7 @@ name = "utsushi"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence"] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "clipboard"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif", "tiff", "avif-native"] }
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
@@ -20,6 +20,10 @@ serde_json = "1"
 anyhow = "1"
 ab_glyph = "0.2"
 rayon = "1"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = "0.30.13"
 
 [profile.dev]
 opt-level = 1

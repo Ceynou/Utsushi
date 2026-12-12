@@ -504,44 +504,70 @@ pub fn components(w: usize, h: usize, on: impl Fn(usize) -> bool) -> Vec<Comp> {
 // ---------------------------------------------------------------- reading order and ruby
 
 /// Sort lines in reading order: vertical books right to left, column by column, top to
-/// bottom inside a column; horizontal ones row by row.
+/// bottom inside a column; horizontal ones row by row. The book's text comes first; furigana
+/// next; page numbers, running headers and ignored boxes last, each in their own order, so a
+/// header lying across several columns can't pull them together.
 pub fn reading_order(lines: &mut [Line], vertical_book: bool) {
+    let rank = |l: &Line| if l.kind.in_book() { 0 } else if l.kind == LineKind::Ruby { 1 } else { 2 };
+    let mut out: Vec<Line> = Vec::with_capacity(lines.len());
+    for r in 0..3 {
+        let mut part: Vec<Line> = lines.iter().filter(|l| rank(l) == r).cloned().collect();
+        order_columns(&mut part, vertical_book);
+        out.extend(part);
+    }
+    lines.clone_from_slice(&out);
+}
+
+fn order_columns(lines: &mut [Line], vertical_book: bool) {
     // Group lines into columns (rows for horizontal books) that overlap across, then read
     // the columns right to left and each column top to bottom. Every sort below compares
     // plain numbers, so it is always a consistent order (a mixed comparison is not, and
     // Rust stops the program when a sort finds that out).
     let across = |b: &BBox| if vertical_book { (b.x0, b.x1) } else { (b.y0, b.y1) };
     let along = |b: &BBox| if vertical_book { b.y0 } else { b.x0 };
+    // a box much wider across than a line (a title set sideways, a caption) stands alone
+    // instead of joining the columns it lies over
+    let mut widths: Vec<f32> = lines.iter().map(|l| across(&l.bbox).1 - across(&l.bbox).0).collect();
+    widths.sort_by(|a, b| a.total_cmp(b));
+    let usual = widths.get(widths.len() / 2).copied().unwrap_or(0.0).max(1.0);
+    let big = |b: &BBox| lines.len() >= 3 && across(b).1 - across(b).0 > usual * 2.2;
     let mut idx: Vec<usize> = (0..lines.len()).collect();
     idx.sort_by(|&a, &b| {
         let (ca, cb) = (across(&lines[a].bbox), across(&lines[b].bbox));
         let (ma, mb) = ((ca.0 + ca.1) / 2.0, (cb.0 + cb.1) / 2.0);
         if vertical_book { mb.total_cmp(&ma) } else { ma.total_cmp(&mb) }
     });
-    // (low, high, members) per group
-    let mut groups: Vec<(f32, f32, Vec<usize>)> = vec![];
+    // (low, high, members, stands alone) per group
+    let mut groups: Vec<(f32, f32, Vec<usize>, bool)> = vec![];
     for i in idx {
         let (lo, hi) = across(&lines[i].bbox);
         let w = (hi - lo).max(1.0);
-        let hit = groups.iter().position(|g| {
-            let ov = hi.min(g.1) - lo.max(g.0);
-            ov > 0.5 * w.min((g.1 - g.0).max(1.0))
-        });
+        let alone = big(&lines[i].bbox);
+        let hit = if alone {
+            None
+        } else {
+            groups.iter().position(|g| {
+                let ov = hi.min(g.1) - lo.max(g.0);
+                !g.3 && ov > 0.5 * w.min((g.1 - g.0).max(1.0))
+            })
+        };
         match hit {
             Some(g) => {
                 groups[g].0 = groups[g].0.min(lo);
                 groups[g].1 = groups[g].1.max(hi);
                 groups[g].2.push(i);
             }
-            None => groups.push((lo, hi, vec![i])),
+            None => groups.push((lo, hi, vec![i], alone)),
         }
     }
+    // a lone wide box is read where its start lies (its right edge in vertical text)
+    let key = |g: &(f32, f32, Vec<usize>, bool)| if g.3 { if vertical_book { g.1 } else { g.0 } } else { (g.0 + g.1) / 2.0 };
     groups.sort_by(|a, b| {
-        let (ma, mb) = ((a.0 + a.1) / 2.0, (b.0 + b.1) / 2.0);
+        let (ma, mb) = (key(a), key(b));
         if vertical_book { mb.total_cmp(&ma) } else { ma.total_cmp(&mb) }
     });
     let mut order: Vec<usize> = vec![];
-    for (_, _, mut m) in groups {
+    for (_, _, mut m, _) in groups {
         m.sort_by(|&a, &b| along(&lines[a].bbox).total_cmp(&along(&lines[b].bbox)));
         order.extend(m);
     }
@@ -772,6 +798,9 @@ pub struct RubyLinkDetail {
     pub parent_id: u64,
     pub parent_bbox: BBox,
     pub target_bbox: BBox,
+    /// Visible-character span on the parent line (`usize::MAX` when no kanji span fits).
+    pub base_start: usize,
+    pub base_end: usize,
     pub base_text: String,
     pub reading_text: String,
     pub newly_inferred: bool,
@@ -804,6 +833,8 @@ pub fn attach_ruby_with_details(
                 parent_id: 0,
                 parent_bbox: rl.bbox,
                 target_bbox: rl.bbox,
+                base_start: usize::MAX,
+                base_end: usize::MAX,
                 base_text: String::new(),
                 reading_text: reading,
                 newly_inferred,
@@ -825,6 +856,8 @@ pub fn attach_ruby_with_details(
                 parent_id: pl.id,
                 parent_bbox: pl.bbox,
                 target_bbox: default_target,
+                base_start: usize::MAX,
+                base_end: usize::MAX,
                 base_text: String::new(),
                 reading_text: reading,
                 newly_inferred,
@@ -834,15 +867,21 @@ pub fn attach_ruby_with_details(
         }
         let n = plain.len();
         let (start, len) = if pl.vertical { (pl.bbox.y0, pl.bbox.h()) } else { (pl.bbox.x0, pl.bbox.w()) };
-        let use_pos = pl.chars.len() == n && plain_text(&pl.text) == pl.ocr_text;
+        let slots = pl.review_slots().filter(|s| s.len() == n);
+        let use_pos = slots.is_some();
         let centre = |k: usize| -> f32 {
-            if use_pos {
-                if let Some(cb) = pl.chars[k].bbox {
-                    return if pl.vertical { cb.cy() } else { cb.cx() };
-                }
-                start + len * pl.chars[k].pos
-            } else {
-                start + len * (k as f32 + 0.5) / n as f32
+            match &slots {
+                Some(s) => match s[k].bbox {
+                    Some(cb) => {
+                        if pl.vertical {
+                            cb.cy()
+                        } else {
+                            cb.cx()
+                        }
+                    }
+                    None => start + len * s[k].pos,
+                },
+                None => start + len * (k as f32 + 0.5) / n as f32,
             }
         };
         let (ra, rb) = if pl.vertical { (rl.bbox.y0, rl.bbox.y1) } else { (rl.bbox.x0, rl.bbox.x1) };
@@ -867,6 +906,8 @@ pub fn attach_ruby_with_details(
                 parent_id: pl.id,
                 parent_bbox: pl.bbox,
                 target_bbox: default_target,
+                base_start: usize::MAX,
+                base_end: usize::MAX,
                 base_text: String::new(),
                 reading_text: reading,
                 newly_inferred,
@@ -876,7 +917,7 @@ pub fn attach_ruby_with_details(
         }
         let target_bbox = if use_pos {
             (a..b)
-                .filter_map(|k| pl.chars.get(k).and_then(|c| c.bbox))
+                .filter_map(|k| slots.as_ref().and_then(|s| s.get(k)).and_then(|c| c.bbox))
                 .reduce(|u, cb| u.union(&cb))
                 .unwrap_or(default_target)
         } else if pl.vertical {
@@ -908,6 +949,8 @@ pub fn attach_ruby_with_details(
                 parent_id: lines[p].id,
                 parent_bbox: lines[p].bbox,
                 target_bbox,
+                base_start: a,
+                base_end: b,
                 base_text,
                 reading_text: reading,
                 newly_inferred,
@@ -922,6 +965,70 @@ pub fn attach_ruby_with_details(
     (placed, details)
 }
 
+/// Remove ruby groups that came from a furigana box, so a re-read can link that box again
+/// from its new text and character measurements. Ruby without a matching box-backed span is
+/// left alone: older projects did not record which groups were automatic, so geometry is the
+/// available evidence. Call this before merging new OCR, then call `attach_ruby` afterwards.
+pub fn detach_automatic_ruby(lines: &mut [Line]) -> usize {
+    // Measure the box targets on plain text. This also makes old character measurements usable
+    // when the existing ruby notation itself would otherwise hide their character slots.
+    let mut probe = lines.to_vec();
+    for l in probe.iter_mut() {
+        let mut an = crate::model::Annotated::parse(&l.text);
+        if !an.ruby.is_empty() {
+            an.ruby.clear();
+            l.text = an.render();
+        }
+    }
+    let (_, details) = attach_ruby_with_details(&mut probe, &Default::default(), false);
+    let mut spans_by_parent: std::collections::HashMap<u64, Vec<(usize, usize)>> = Default::default();
+    for d in details {
+        if d.parent_id != 0 && d.base_start != usize::MAX && d.base_start < d.base_end {
+            spans_by_parent.entry(d.parent_id).or_default().push((d.base_start, d.base_end));
+        }
+    }
+
+    let mut removed = 0;
+    for l in lines.iter_mut() {
+        let Some(spans) = spans_by_parent.get(&l.id) else { continue };
+        let mut an = crate::model::Annotated::parse(&l.text);
+        let old_len = an.ruby.len();
+        let removed_starts: Vec<usize> = an
+            .ruby
+            .iter()
+            .filter(|(a, b, _)| spans.contains(&(*a, *b)))
+            .map(|(a, _, _)| *a)
+            .collect();
+        an.ruby.retain(|(a, b, _)| !spans.contains(&(*a, *b)));
+        removed += old_len - an.ruby.len();
+        if !removed_starts.is_empty() {
+            l.ruby_ok.retain(|(a, _)| !removed_starts.contains(a));
+            l.text = an.render();
+        }
+    }
+    removed
+}
+
+/// Prepare old ruby for a box re-read. The default refreshes box-backed automatic readings
+/// and preserves unboxed manual ones. When `replace_all` is on, every reading and ruby check
+/// mark is removed so all furigana can be linked again from the new OCR measurements.
+pub fn detach_ruby_for_reread(lines: &mut [Line], replace_all: bool) -> usize {
+    if !replace_all {
+        return detach_automatic_ruby(lines);
+    }
+    let mut removed = 0;
+    for l in lines.iter_mut() {
+        let mut an = crate::model::Annotated::parse(&l.text);
+        removed += an.ruby.len();
+        if !an.ruby.is_empty() {
+            an.ruby.clear();
+            l.text = an.render();
+        }
+        l.ruby_ok.clear();
+    }
+    removed
+}
+
 /// Put the reading of each furigana line into its parent line as ruby notation, over the
 /// kanji it sits beside. Returns how many were placed.
 pub fn attach_ruby(lines: &mut [Line]) -> usize {
@@ -930,6 +1037,29 @@ pub fn attach_ruby(lines: &mut [Line]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_running_header_across_columns_does_not_mix_them() {
+        use crate::model::*;
+        // page 6 of the booklet: columns right to left, the header lying across three of them
+        let col = |id: u64, x0: f32, y0: f32, y1: f32| {
+            let mut l = Line::new(id, BBox::new(x0, y0, x0 + 38.0, y1), true);
+            l.text = format!("{id}");
+            l
+        };
+        let mut lines = vec![col(16, 637.0, 255.0, 1770.0), col(17, 574.0, 237.0, 1772.0), col(18, 455.0, 256.0, 638.0), col(19, 390.0, 256.0, 1770.0)];
+        let mut head = Line::new(20, BBox::new(248.0, 118.0, 559.0, 146.0), false);
+        head.kind = LineKind::RunningHead;
+        lines.push(head);
+        lines.push(col(21, 518.0, 237.0, 405.0));
+        lines.push(col(22, 330.0, 244.0, 831.0));
+        let mut furi = Line::new(30, BBox::new(612.0, 400.0, 626.0, 460.0), true);
+        furi.kind = LineKind::Ruby;
+        lines.push(furi);
+        super::reading_order(&mut lines, true);
+        let ids: Vec<u64> = lines.iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![16, 17, 21, 18, 19, 22, 30, 20]);
+    }
+
     #[test]
     fn models_load_twice_in_one_run() {
         let Some(dir) = super::find_ppocr("") else { return };
@@ -1004,5 +1134,46 @@ mod tests {
         assert_eq!(placed, 1);
         let p_text = &lines.iter().find(|l| l.id == 1).unwrap().text;
         assert_eq!(p_text, "｜司書《ししょ》の老人は、｜眼鏡《めがね》の奥で静かに微笑んでいる。");
+    }
+
+    #[test]
+    fn reread_can_preserve_or_replace_all_ruby() {
+        use crate::model::{BBox, CharGuess, Line, LineKind};
+        let plain = "漢字と手動";
+        let chars: Vec<char> = plain.chars().collect();
+        let mut parent = Line::new(1, BBox::new(100.0, 0.0, 140.0, 200.0), true);
+        parent.text = "｜漢字《ふるい》と｜手動《てどう》".into();
+        parent.ocr_text = plain.into();
+        parent.chars = chars
+            .iter()
+            .enumerate()
+            .map(|(k, c)| CharGuess {
+                ch: c.to_string(),
+                p: 0.9,
+                pos: (k as f32 + 0.5) / chars.len() as f32,
+                alts: vec![],
+                bbox: Some(BBox::new(105.0, k as f32 * 40.0 + 5.0, 135.0, k as f32 * 40.0 + 35.0)),
+            })
+            .collect();
+        parent.ruby_ok = vec![(0, "ふるい".into()), (3, "てどう".into())];
+
+        let mut ruby = Line::new(2, BBox::new(142.0, 0.0, 160.0, 80.0), true);
+        ruby.kind = LineKind::Ruby;
+        ruby.text = "かんじ".into();
+        ruby.ocr_text = "かんじ".into();
+        let mut lines = vec![parent, ruby];
+
+        assert_eq!(super::detach_ruby_for_reread(&mut lines, false), 1);
+        assert_eq!(lines[0].text, "漢字と｜手動《てどう》");
+        assert_eq!(lines[0].ruby_ok, vec![(3, "てどう".into())]);
+        assert_eq!(super::attach_ruby(&mut lines), 1);
+        assert_eq!(lines[0].text, "｜漢字《かんじ》と｜手動《てどう》");
+
+        // The explicit full-replacement option includes the hand-entered group and all check marks.
+        assert_eq!(super::detach_ruby_for_reread(&mut lines, true), 2);
+        assert_eq!(lines[0].text, "漢字と手動");
+        assert!(lines[0].ruby_ok.is_empty());
+        assert_eq!(super::attach_ruby(&mut lines), 1);
+        assert_eq!(lines[0].text, "｜漢字《かんじ》と手動");
     }
 }

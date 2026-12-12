@@ -211,11 +211,11 @@ impl App {
             ui.separator();
             ui.label("Size");
             ui.spacing_mut().slider_width = 70.0;
-            if ui.add(egui::Slider::new(&mut me.settings.check_zoom, 0.3..=5.0).logarithmic(true).show_value(false)).on_hover_text("Ctrl+wheel, + and − also change it. Long lines are cut into several columns.").changed() {
+            if ui.add(egui::Slider::new(&mut me.settings.check_zoom, 0.3..=5.0).logarithmic(true).show_value(false)).on_hover_text("Ctrl+wheel, + and − also change it. Long lines wrap at safe gaps between character boxes.").changed() {
                 me.settings.save();
             }
             if !me.check_ruby {
-                if ui.checkbox(&mut me.settings.grid_chars, "Square grid").on_hover_text("Put every character in one square, as the book prints them (。 and ー take the same room)").changed() {
+                if ui.checkbox(&mut me.settings.grid_chars, "Square grid").on_hover_text("Fit full character squares between the first and last useful spotted characters, including after text corrections. Punctuation and 一 cannot pull the endpoints out of place, and keep their proper positions inside the grid.").changed() {
                     me.settings.save();
                 }
                 ui.separator();
@@ -233,6 +233,9 @@ impl App {
                 ui.separator();
                 if ui.button("✓ All ruby correct").on_hover_text("Mark every reading on this page as checked").clicked() {
                     me.confirm_all_ruby();
+                }
+                if ui.button("Link loose readings").on_hover_text("Bulk-link every furigana box on this page to the line beside it. No OCR, detection or tightening; existing ruby is kept.").clicked() {
+                    me.link_ruby_bulk(false);
                 }
                 if ui.button("Split all per kanji").on_hover_text("Every reading on this page that the scan or the rest of the book explains gets one part per kanji; whole-word readings are kept").clicked() {
                     me.split_ruby_auto(false);
@@ -331,6 +334,8 @@ impl App {
             painter.rect_filled(frame, 6.0, if sel { BG3 } else { Color32::from_rgb(34, 36, 42) });
             if sel {
                 painter.rect_stroke(frame, 6.0, Stroke::new(2.0, ACCENT), StrokeKind::Inside);
+            } else if self.multi.contains(&l.id) {
+                painter.rect_stroke(frame, 6.0, Stroke::new(2.0, Color32::from_rgb(90, 220, 255)), StrokeKind::Inside);
             } else if l.verified {
                 painter.rect_stroke(frame, 6.0, Stroke::new(1.0, OK.gamma_multiply(0.6)), StrokeKind::Inside);
             }
@@ -366,7 +371,12 @@ impl App {
             cursor = if flow_v { frame.left() - 8.0 } else { frame.bottom() + 8.0 };
         }
         if let Some(id) = clicked {
-            self.sel = Some(id);
+            if ui.input(|i| i.modifiers.command) {
+                self.toggle_multi(id);
+            } else {
+                self.multi.clear();
+                self.sel = Some(id);
+            }
         }
         if double {
             self.focus_editor = true;
@@ -538,7 +548,7 @@ impl App {
                 self.ruby_whole(&it);
             }
             if f2 {
-                ctx.memory_mut(|mem| mem.request_focus(egui::Id::new(("rpart", it.line_id, it.a, 0usize))));
+                ctx.memory_mut(|mem| mem.request_focus(egui::Id::unique(("rpart", it.line_id, it.a, 0usize))));
             }
             if ctrl_r && !it.loose() {
                 self.open_ruby_range(it.line_id, it.a, it.b, it.reading.clone());
@@ -551,87 +561,115 @@ impl App {
         let sel_key = self.ruby_sel;
         let zoom = self.settings.check_zoom;
         let font = book_font(20.0);
-        let mut ui_area = ui.new_child(egui::UiBuilder::new().max_rect(area.shrink(4.0)));
         let mut action: Option<(RubyItem, &'static str)> = None;
         let mut new_reading: Option<(RubyItem, String)> = None;
         let mut pick: Option<(u64, usize)> = None;
         let mut field_focused = false;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui_area, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                for it in &items {
-                    let sel = Some(it.key()) == sel_key;
-                    let s = (150.0 * zoom / it.thick).clamp(0.05, 6.0);
-                    let tex = self.region_texture(&ctx, (1u64 << 62) | (it.line_id << 16) | (it.a.min(0xffff) as u64), it.region, s);
-                    let img_size = Vec2::new(it.region.w() * s, it.region.h() * s);
-                    let size = (it.em * s * 0.9).clamp(12.0, 120.0);
-                    let fill = if sel { BG3 } else { Color32::from_rgb(34, 36, 42) };
-                    let stroke = if sel {
-                        Stroke::new(2.0, ACCENT)
-                    } else if it.checked {
-                        Stroke::new(1.0, OK.gamma_multiply(0.6))
-                    } else if it.loose() {
-                        Stroke::new(1.0, WARN.gamma_multiply(0.7))
-                    } else {
-                        Stroke::NONE
-                    };
-                    // start a new row when this card would not fit
-                    let est_w = {
-                        let nb = it.base.len().max(1) as f32;
-                        let w = if it.vertical { img_size.x + 10.0 + size * 1.85 } else { img_size.x.max(nb * size * 1.08) };
-                        w.max(if sel { 200.0 } else { 0.0 }) + 14.0
-                    };
-                    if ui.available_width() < est_w && ui.cursor().left() > ui.max_rect().left() + 1.0 {
-                        ui.end_row();
+        let Some(si) = items.iter().position(|i| Some(i.key()) == sel_key) else { return };
+        let it = items[si].clone();
+        // the selected reading, large, on the left; every reading of the page listed on the right
+        let list_w = 210.0_f32.min(area.width() * 0.35);
+        let focus = Rect::from_min_max(area.min + Vec2::new(4.0, 4.0), Pos2::new(area.right() - list_w - 8.0, area.bottom() - 4.0));
+        let list = Rect::from_min_max(Pos2::new(area.right() - list_w - 2.0, area.top() + 4.0), area.max - Vec2::new(2.0, 4.0));
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(focus));
+        egui::Frame::new().fill(BG3).stroke(Stroke::new(2.0, ACCENT)).corner_radius(6.0).inner_margin(egui::Margin::same(8)).show(&mut fui, |ui| {
+            ui.set_width(focus.width() - 20.0);
+            ui.horizontal(|ui| {
+                if ui.small_button("◀").on_hover_text("Previous reading (← or ↑)").clicked() && si > 0 {
+                    pick = Some(items[si - 1].key());
+                }
+                ui.label(RichText::new(format!("Reading {} of {}", si + 1, items.len())).strong());
+                if ui.small_button("▶").on_hover_text("Next reading (→ or ↓)").clicked() && si + 1 < items.len() {
+                    pick = Some(items[si + 1].key());
+                }
+                let (mark, mc) = if it.checked { ("✓ checked", OK) } else if it.loose() { ("! furigana not on a line", WARN) } else { ("not checked yet", MUTED) };
+                ui.label(RichText::new(mark).color(mc).small());
+            });
+            ui.add_space(4.0);
+            // as large as the panel allows
+            let room_h = (focus.height() - 190.0).max(80.0);
+            let room_w = (focus.width() * 0.55).max(80.0);
+            let s0 = (220.0 * zoom / it.thick).clamp(0.05, 8.0);
+            let s = s0.min(room_h / it.region.h().max(1.0)).min(room_w / it.region.w().max(1.0));
+            let tex = self.region_texture(&ctx, (1u64 << 62) | (it.line_id << 16) | (it.a.min(0xffff) as u64), it.region, s);
+            let img_size = Vec2::new(it.region.w() * s, it.region.h() * s);
+            let size = (it.em * s * 0.9).clamp(14.0, 110.0);
+            let nb = it.base.len().max(1) as f32;
+            let sample = if it.loose() {
+                if it.vertical { Vec2::new(size * 1.4, img_size.y.max(size)) } else { Vec2::new(img_size.x.max(size), size * 1.4) }
+            } else if it.vertical {
+                Vec2::new(size * 1.85, nb * size * 1.08)
+            } else {
+                Vec2::new(nb * size * 1.08, size * 1.75)
+            };
+            let gap = 24.0;
+            let pair = if it.vertical { Vec2::new(img_size.x + gap + sample.x, img_size.y.max(sample.y)) } else { Vec2::new(img_size.x.max(sample.x), img_size.y + gap + sample.y) };
+            let (pr, _) = ui.allocate_exact_size(pair, Sense::hover());
+            let img_rect = if it.vertical { Rect::from_min_size(Pos2::new(pr.right() - img_size.x, pr.top()), img_size) } else { Rect::from_min_size(Pos2::new(pr.left() + (pair.x - img_size.x) * 0.5, pr.top()), img_size) };
+            match &tex {
+                Some(t) => {
+                    ui.painter().image(t.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                }
+                None => {
+                    ui.painter().rect_filled(img_rect, 2.0, BG2);
+                }
+            }
+            let at = if it.vertical { Pos2::new(pr.left(), pr.top() + (pair.y - sample.y) * 0.5) } else { Pos2::new(pr.left() + (pair.x - sample.x) * 0.5, img_rect.bottom() + gap) };
+            draw_ruby_sample(ui.painter(), at, &it.base, &it.reading, it.vertical, size, &font, Color32::from_rgb(235, 235, 235));
+            ui.add_space(6.0);
+            // what "Per kanji" would do, and why, before pressing it
+            if !it.loose() && it.base.len() >= 2 && reading_parts(&it.reading, it.base.len()).is_none() {
+                let flat: String = it.reading.chars().filter(|c| !matches!(c, '・' | ' ' | '　' | '.')).collect();
+                let table = crate::monoruby::learned(&self.pr);
+                let dict = self.dict.clone();
+                let guess = self.page().and_then(|p| {
+                    let li = p.lines.iter().position(|l| l.id == it.line_id)?;
+                    Some(crate::monoruby::best_split(&p.lines, li, it.a, it.b, &flat, &table, &dict))
+                });
+                let base: String = it.base.iter().collect();
+                let msg = match guess.flatten() {
+                    Some((parts, how)) => {
+                        let shown: String = it.base.iter().zip(&parts).map(|(c, p)| format!("{c}《{p}》")).collect();
+                        let why = match how {
+                            crate::monoruby::How::Dictionary => "each kanji's dictionary readings fit only this way",
+                            crate::monoruby::How::Position => "each kana sits clearly beside its kanji on the scan",
+                            crate::monoruby::How::Book => "from readings elsewhere in the book — check it",
+                        };
+                        format!("Per kanji (M) would give {shown}: {why}")
                     }
-                    let card = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(6.0).inner_margin(egui::Margin::same(6)).show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            if sel {
-                                ui.set_min_width(200.0);
-                            }
-                            ui.horizontal(|ui| {
-                                let (mark, mc) = if it.checked { ("✓", OK) } else if it.loose() { ("!", WARN) } else { ("•", MUTED) };
-                                ui.label(RichText::new(mark).color(mc).strong());
-                                if it.loose() {
-                                    ui.label(RichText::new("furigana not on a line").small().color(WARN));
-                                }
-                            });
-                            // the scan beside the typed ruby: picture on the right of a
-                            // vertical sample (as in the book), above a horizontal one
-                            let nb = it.base.len().max(1) as f32;
-                            let sample = if it.loose() {
-                                if it.vertical { Vec2::new(size * 1.4, img_size.y.max(size)) } else { Vec2::new(img_size.x.max(size), size * 1.4) }
-                            } else if it.vertical {
-                                Vec2::new(size * 1.85, nb * size * 1.08)
-                            } else {
-                                Vec2::new(nb * size * 1.08, size * 1.75)
-                            };
-                            let gap = 10.0;
-                            let pair = if it.vertical { Vec2::new(img_size.x + gap + sample.x, img_size.y.max(sample.y)) } else { Vec2::new(img_size.x.max(sample.x), img_size.y + gap + sample.y) };
-                            let (pr, _) = ui.allocate_exact_size(pair, Sense::hover());
-                            let img_rect = if it.vertical { Rect::from_min_size(Pos2::new(pr.right() - img_size.x, pr.top()), img_size) } else { Rect::from_min_size(Pos2::new(pr.left() + (pair.x - img_size.x) * 0.5, pr.top()), img_size) };
-                            match &tex {
-                                Some(t) => {
-                                    ui.painter().image(t.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                                }
-                                None => {
-                                    ui.painter().rect_filled(img_rect, 2.0, BG2);
-                                }
-                            }
-                            let at = if it.vertical { Pos2::new(pr.left(), pr.top() + (pair.y - sample.y) * 0.5) } else { Pos2::new(pr.left() + (pair.x - sample.x) * 0.5, img_rect.bottom() + gap) };
-                            draw_ruby_sample(ui.painter(), at, &it.base, &it.reading, it.vertical, size, &font, Color32::from_rgb(235, 235, 235));
-                            if sel {
-                                ui.add_space(4.0);
-                                field_focused |= ruby_editor(ui, it, &mut action, &mut new_reading);
-                            }
-                        });
+                    None if crate::monoruby::is_jukujikun(&base) => format!("{base} is read as a whole word: kept whole"),
+                    None if dict.is_empty() => "Per kanji (M): no evidence to split it — add a kanji dictionary in Settings".to_string(),
+                    None => "Per kanji (M): the dictionaries and the scan don't show how it splits (or it's read as a whole)".to_string(),
+                };
+                ui.label(RichText::new(msg).small().color(MUTED));
+            }
+            field_focused |= ruby_editor(ui, &it, &mut action, &mut new_reading);
+        });
+        // the list
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        let last_id = egui::Id::unique("ruby-list-last");
+        let last: Option<(u64, usize)> = ui.data(|d| d.get_temp(last_id));
+        let moved = last != Some(it.key()) || scroll_to;
+        ui.data_mut(|d| d.insert_temp(last_id, it.key()));
+        egui::Frame::new().fill(BG2).corner_radius(6.0).inner_margin(egui::Margin::same(4)).show(&mut lui, |ui| {
+            ui.set_min_size(list.size() - Vec2::splat(8.0));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (k, x) in items.iter().enumerate() {
+                    let (mark, mc) = if x.checked { ("✓", OK) } else if x.loose() { ("!", WARN) } else { ("•", MUTED) };
+                    let full = if x.loose() { format!("《{}》", x.reading) } else { format!("{}《{}》", x.base.iter().collect::<String>(), x.reading) };
+                    let max = ((list_w - 40.0) / 15.0) as usize;
+                    let label = if full.chars().count() > max { format!("{}…", full.chars().take(max.saturating_sub(1)).collect::<String>()) } else { full.clone() };
+                    let r = ui.horizontal(|ui| {
+                        ui.label(RichText::new(mark).color(mc));
+                        ui.selectable_label(k == si, RichText::new(label).size(15.0))
                     });
-                    let r = card.response.interact(Sense::click());
-                    if r.clicked() {
-                        pick = Some(it.key());
+                    let r2 = r.inner.on_hover_text(full);
+                    if r2.clicked() {
+                        pick = Some(x.key());
                     }
-                    if sel && scroll_to {
-                        r.scroll_to_me(Some(egui::Align::Center));
+                    let r = egui::InnerResponse { inner: r2, response: r.response };
+                    if k == si && moved {
+                        r.inner.scroll_to_me(Some(egui::Align::Center));
                     }
                 }
             });
@@ -714,14 +752,14 @@ fn ruby_editor(ui: &mut Ui, it: &RubyItem, action: &mut Option<(RubyItem, &'stat
     egui::Grid::new(("rgrid", it.line_id, it.a)).num_columns(2).spacing([4.0, 2.0]).show(ui, |ui| {
         // what is being typed stays here until every box has something in it, so a box
         // can be emptied and typed again
-        let buf_id = egui::Id::new(("rbuf", it.line_id, it.a, it.reading.clone()));
+        let buf_id = egui::Id::unique(("rbuf", it.line_id, it.a, it.reading.clone()));
         if per || n == 1 {
             let mut ps: Vec<String> = ui.data(|d| d.get_temp::<Vec<String>>(buf_id)).unwrap_or_else(|| parts.clone().unwrap_or_else(|| vec![it.reading.clone()]));
             ps.resize(n.max(1), String::new());
             let mut changed = false;
             for (i, c) in it.base.iter().enumerate() {
                 ui.label(RichText::new(c.to_string()).size(20.0).strong());
-                let r = ui.add(egui::TextEdit::singleline(&mut ps[i]).id(egui::Id::new(("rpart", it.line_id, it.a, i))).desired_width(86.0).font(FontId::proportional(17.0)));
+                let r = ui.add(egui::TextEdit::singleline(&mut ps[i]).id(egui::Id::unique(("rpart", it.line_id, it.a, i))).desired_width(86.0).font(FontId::proportional(17.0)));
                 focused |= r.has_focus();
                 changed |= r.changed();
                 ui.end_row();
@@ -736,7 +774,7 @@ fn ruby_editor(ui: &mut Ui, it: &RubyItem, action: &mut Option<(RubyItem, &'stat
         } else {
             let mut r: String = ui.data(|d| d.get_temp::<String>(buf_id)).unwrap_or_else(|| it.reading.clone());
             ui.label(RichText::new(it.base.iter().collect::<String>()).size(20.0).strong());
-            let resp = ui.add(egui::TextEdit::singleline(&mut r).id(egui::Id::new(("rpart", it.line_id, it.a, 0usize))).desired_width(120.0).font(FontId::proportional(17.0)));
+            let resp = ui.add(egui::TextEdit::singleline(&mut r).id(egui::Id::unique(("rpart", it.line_id, it.a, 0usize))).desired_width(120.0).font(FontId::proportional(17.0)));
             focused |= resp.has_focus();
             if resp.changed() {
                 if !r.trim().is_empty() {

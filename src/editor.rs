@@ -38,7 +38,7 @@ impl App {
             });
         });
         // the text itself
-        let id = egui::Id::new(("line-text", line.id));
+        let id = egui::Id::unique(("line-text", line.id));
         let mut text = line.text.clone();
         let out = egui::TextEdit::multiline(&mut text)
             .id(id)
@@ -48,6 +48,7 @@ impl App {
             .return_key(Some(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter)))
             .show(ui);
         let resp = out.response.response.clone();
+        crate::textmenu::text_menu(ui, &resp, id, &mut text);
         if self.focus_editor {
             resp.request_focus();
             self.focus_editor = false;
@@ -118,11 +119,9 @@ impl App {
             if ui.small_button("Tighten (T)").on_hover_text("Shrink this box tightly around its ink and CharSpot character boxes (never expands)").clicked() {
                 self.tighten_selected_box(&ctx);
             }
-            if ui.small_button("Tighten all").on_hover_text("Bulk-tighten all boxes on this page and shrink line boxes past touching ruby boxes (Shift+T)").clicked() {
-                self.tighten_page_boxes(&ctx);
-            }
-            if ui.small_button("Infer ruby (R)").on_hover_text("Infer furigana boxes on this page, tighten them, and link their readings").clicked() {
-                self.infer_ruby_page(&ctx);
+            if ui.small_button("Nearby ink…").on_hover_text("Preview this box expanded to nearby characters or ink, then Apply or Cancel; no OCR or text changes").clicked() {
+                self.preview_nearby_ink(&ctx, true);
+                return;
             }
             if ui.small_button("Expand (E)").on_hover_text("Expand this box on all 4 sides").clicked() {
                 self.expand_selected_box(8.0);
@@ -133,11 +132,13 @@ impl App {
             if ui.small_button("Same width (U)").on_hover_text("Set this box's thickness to match the page's body lines").clicked() {
                 self.uniform_thickness_selected();
             }
-            if ui.small_button("Read again").on_hover_text("Read this box again with the model").clicked() {
+            if ui.small_button("Read again").on_hover_text("Read this box again and link its furigana. The Read pages menu can optionally replace ALL automatic and manual ruby.").clicked() {
                 self.reread_lines(&[line.id]);
             }
-            if ui.small_button("⇔ Join next").on_hover_text("Join with the next line (for a line the detector cut in two)").clicked() {
-                self.join_next();
+            let join_label = if line.vertical { "Join below (Shift+J)" } else { "Join along row (Shift+J)" };
+            if ui.small_button(join_label).on_hover_text("Join every matching box after this one along the reading axis; furigana and other columns stay separate").clicked() {
+                self.join_reading_axis();
+                return;
             }
             if ui.small_button("✂ Cut at cursor").on_hover_text("Split this box in two where the text cursor is (Ctrl+K): the text and ruby go with their half").clicked() {
                 self.split_at_text_cursor();
@@ -217,8 +218,12 @@ impl App {
                 for (i, c) in line.chars.iter().enumerate() {
                     let label = RichText::new(&c.ch).size(16.0).color(conf_color(c.p));
                     let r = ui.menu_button(label, |ui| {
-                        ui.label(RichText::new(format!("{} — {:.0}% sure", c.ch, c.p * 100.0)).strong());
-                        for (alt, p) in &c.alts {
+                        // the reader's own choice first: clicking it keeps it and marks it sure
+                        if ui.button(RichText::new(format!("{}    {:.0}%  ✓ keep", c.ch, c.p * 100.0)).size(18.0).strong()).on_hover_text("This is right: keep it and stop marking it as unsure").clicked() {
+                            replace = Some((i, c.ch.clone()));
+                            ui.close();
+                        }
+                        for (alt, p) in c.alts.iter().filter(|a| a.0 != c.ch) {
                             if ui.button(RichText::new(format!("{alt}    {:.0}%", p * 100.0)).size(18.0)).clicked() {
                                 replace = Some((i, alt.clone()));
                                 ui.close();
@@ -232,18 +237,8 @@ impl App {
                 }
             });
             if let Some((i, alt)) = replace {
-                if let Some(l) = self.sel_line_mut() {
-                    let mi = plain_to_markup_index(&l.text, i);
-                    let mut cs: Vec<char> = l.text.chars().collect();
-                    if mi < cs.len() {
-                        cs.splice(mi..mi + 1, alt.chars());
-                        l.text = cs.into_iter().collect();
-                    }
-                    l.chars[i].ch = alt;
-                    l.chars[i].p = 1.0;
-                    l.ocr_text = l.chars.iter().map(|c| c.ch.as_str()).collect();
-                }
-                self.changed();
+                self.snapshot();
+                self.replace_char(line.id, i, &alt);
             }
         }
         self.ruby_list(ui, &line);
@@ -321,26 +316,6 @@ impl App {
         if let Some(l) = self.sel_line_mut() {
             l.text = an.render();
         }
-        self.changed();
-    }
-
-    fn join_next(&mut self) {
-        let Some(id) = self.sel else { return };
-        let ids: Vec<u64> = self.page().map(|p| p.lines.iter().filter(|l| l.kind != LineKind::Ruby).map(|l| l.id).collect()).unwrap_or_default();
-        let Some(k) = ids.iter().position(|&i| i == id) else { return };
-        let Some(&next) = ids.get(k + 1) else { return };
-        self.snapshot();
-        let Some(p) = self.page_mut() else { return };
-        let Some(nl) = p.lines.iter().find(|l| l.id == next).cloned() else { return };
-        if let Some(l) = p.lines.iter_mut().find(|l| l.id == id) {
-            l.bbox = l.bbox.union(&nl.bbox);
-            l.text.push_str(&nl.text);
-            l.ocr_text.push_str(&nl.ocr_text);
-            l.chars.clear();
-            l.verified = false;
-        }
-        p.lines.retain(|l| l.id != next);
-        self.crops.clear();
         self.changed();
     }
 

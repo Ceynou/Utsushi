@@ -57,9 +57,12 @@ pub fn split_line_along(l: &Line, k: usize, cut: f32, new_id: u64) -> (Line, Lin
     }
     a.text = part_text(&an, 0, k);
     b.text = part_text(&an, k, n);
-    let matched = l.chars.len() == n && l.plain() == l.ocr_text;
+    // the reader's guesses go with their half when the cut falls between two of them
+    let tk = l.char_slots().and_then(|_| (0..=l.chars.len()).find(|&t| l.token_span(t).0 == k));
+    let matched = tk.is_some();
+    let tk = tk.unwrap_or(0);
     let (start, len) = if l.vertical { (l.bbox.y0, l.bbox.h().max(1.0)) } else { (l.bbox.x0, l.bbox.w().max(1.0)) };
-    for (part, chars) in [(&mut a, if matched { l.chars[..k].to_vec() } else { vec![] }), (&mut b, if matched { l.chars[k..].to_vec() } else { vec![] })] {
+    for (part, chars) in [(&mut a, if matched { l.chars[..tk].to_vec() } else { vec![] }), (&mut b, if matched { l.chars[tk..].to_vec() } else { vec![] })] {
         let (ns, nl) = if part.vertical { (part.bbox.y0, part.bbox.h().max(1.0)) } else { (part.bbox.x0, part.bbox.w().max(1.0)) };
         part.chars = chars
             .into_iter()
@@ -442,7 +445,9 @@ impl App {
             if let Some(i) = p.lines.iter().position(|l| l.id == id) {
                 p.lines.splice(i..i + 1, parts);
             }
-            crate::ocr::reading_order(&mut p.lines, vb);
+            if !p.manual_order {
+                    crate::ocr::reading_order(&mut p.lines, vb);
+                }
         }
         self.crops.clear();
         self.bulk_report = None;
@@ -513,7 +518,9 @@ impl App {
         let id = self.pr.new_id();
         let Some(mut np) = join_parts(&parts, id) else { return };
         let vb = self.pr.page_vertical(&np);
-        crate::ocr::reading_order(&mut np.lines, vb);
+        if !np.manual_order {
+            crate::ocr::reading_order(&mut np.lines, vb);
+        }
         self.pr.pages.splice(a..b, [np]);
         self.cur = a;
         self.after_pages_changed();

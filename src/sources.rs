@@ -190,6 +190,43 @@ pub fn load_page(src: &PageSource, pdf_dpi: u32) -> Result<RgbImage> {
     Ok(img.to_rgb8())
 }
 
+/// A page as it goes into the book as a picture: cropped when the person cropped it.
+pub fn load_picture(page: &crate::model::Page, pdf_dpi: u32) -> Result<RgbImage> {
+    let img = load_page(&page.source, pdf_dpi)?;
+    Ok(match &page.crop {
+        Some(r) => crop_part(&img, r),
+        None => img,
+    })
+}
+
+/// Where the printed picture lies on a scan (0..1): everything that differs from the colour
+/// of the scan's edges, with a little room. None when the whole page is used.
+pub fn trim_bounds(img: &RgbImage) -> Option<crate::model::BBox> {
+    let (w, h) = img.dimensions();
+    if w < 20 || h < 20 {
+        return None;
+    }
+    let luma = |x: u32, y: u32| {
+        let p = img.get_pixel(x, y).0;
+        (p[0] as i32 * 3 + p[1] as i32 * 6 + p[2] as i32) / 10
+    };
+    let mut border: Vec<i32> = (0..w).step_by(4).flat_map(|x| [luma(x, 0), luma(x, h - 1)]).chain((0..h).step_by(4).flat_map(|y| [luma(0, y), luma(w - 1, y)])).collect();
+    border.sort();
+    let bg = border[border.len() / 2];
+    let differs = |x: u32, y: u32| (luma(x, y) - bg).abs() > 40;
+    let step = (w.max(h) / 800).max(1);
+    let col_ink = |x: u32| (0..h).step_by(step as usize).filter(|&y| differs(x, y)).count() as f32 / (h / step) as f32;
+    let row_ink = |y: u32| (0..w).step_by(step as usize).filter(|&x| differs(x, y)).count() as f32 / (w / step) as f32;
+    let min = 0.004;
+    let x0 = (0..w).step_by(step as usize).find(|&x| col_ink(x) > min)?;
+    let x1 = (0..w).rev().step_by(step as usize).find(|&x| col_ink(x) > min)?;
+    let y0 = (0..h).step_by(step as usize).find(|&y| row_ink(y) > min)?;
+    let y1 = (0..h).rev().step_by(step as usize).find(|&y| row_ink(y) > min)?;
+    let pad = 0.006;
+    let r = crate::model::BBox::new((x0 as f32 / w as f32 - pad).max(0.0), (y0 as f32 / h as f32 - pad).max(0.0), (x1 as f32 / w as f32 + pad).min(1.0), (y1 as f32 / h as f32 + pad).min(1.0));
+    (r.w() < 0.98 || r.h() < 0.98).then_some(r).filter(|r| r.w() > 0.2 && r.h() > 0.2)
+}
+
 /// The pixels of a page part (`rect` is 0..1 of the whole scan), in whole-scan pixels.
 pub fn part_px(w: u32, h: u32, rect: &crate::model::BBox) -> (u32, u32, u32, u32) {
     let x0 = ((rect.x0.clamp(0.0, 1.0) * w as f32).round() as u32).min(w.saturating_sub(1));

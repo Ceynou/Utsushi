@@ -119,7 +119,7 @@ pub fn segmentations(base: &[char], reading: &str, known: &dyn Fn(char) -> Vec<(
         let left = rh.len() - pos;
         let need = base.len() - k - 1;
         let mut tried: Vec<usize> = vec![];
-        let mut try_len = |len: usize, w: f32, unknown: bool, cuts: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, f32)>| {
+        let try_len = |len: usize, w: f32, unknown: bool, cuts: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, f32)>| {
             if len == 0 || len + need > left {
                 return;
             }

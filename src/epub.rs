@@ -15,6 +15,28 @@ pub struct Written {
     pub chapters: usize,
     pub pictures: usize,
     pub bytes: u64,
+    /// JPEG XL pictures repacked from their original JPEG without loss.
+    pub jxl_transcoded: usize,
+}
+
+/// Text for the package, contents and navigation files. Many readers (ttsu among them) read
+/// those with an XML parser that turns text made only of a number ("15") into a number,
+/// and then fail on it ("t.replace is not a function"): such text is written with
+/// full-width digits (１５), which every reader keeps as text.
+pub fn meta_text(s: &str) -> String {
+    let t = s.trim();
+    let numeric = !t.is_empty() && (t.parse::<f64>().is_ok() || t.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E' | 'x' | 'X')) && t.chars().any(|c| c.is_ascii_digit()) && !t.chars().any(|c| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E' | 'x' | 'X')));
+    if !numeric && !matches!(t, "true" | "false") {
+        return esc(s);
+    }
+    let wide: String = s
+        .chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+            o => o,
+        })
+        .collect();
+    esc(&wide)
 }
 
 pub fn esc(s: &str) -> String {
@@ -60,6 +82,14 @@ fn inline_text(s: &str, tcy: bool) -> String {
             i += 2;
             continue;
         }
+        // A lone half-width question mark is rotated sideways by many vertical EPUB
+        // readers, while a full-width one is upright. Give both spellings the same,
+        // explicit upright form; a !? pair above still shares one square (縦中横).
+        if matches!(c, '?' | '？') {
+            out.push_str("<span class=\"upright\">？</span>");
+            i += 1;
+            continue;
+        }
         out.push_str(&esc(&c.to_string()));
         i += 1;
     }
@@ -97,7 +127,7 @@ fn xhtml(title: &str, body_class: &str, vertical: bool, body: &str, viewport: Op
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"ja\" class=\"{}\">\n<head>\n<meta charset=\"UTF-8\"/>\n{vp}<title>{}</title>\n<link rel=\"stylesheet\" type=\"text/css\" href=\"../style/book-style.css\"/>\n</head>\n<body class=\"{body_class}\">\n<div class=\"main\">\n\n{body}\n</div>\n</body>\n</html>\n",
         if vertical { "vrtl" } else { "hltr" },
-        esc(title)
+        meta_text(title)
     )
 }
 
@@ -128,6 +158,7 @@ h1, h2, h3 { font-weight: bold; line-height: 1.5; }
 /* ruby, emphasis and tate-chu-yoko */
 ruby > rt { font-size: 0.5em; }
 .tcy { -epub-text-combine: horizontal; -webkit-text-combine: horizontal; text-combine-upright: all; }
+.upright { -epub-text-orientation: upright; -webkit-text-orientation: upright; text-orientation: upright; }
 .em-sesame { -epub-text-emphasis-style: filled sesame; -webkit-text-emphasis-style: filled sesame; text-emphasis-style: filled sesame; }
 .hltr .em-sesame { -epub-text-emphasis-style: filled dot; -webkit-text-emphasis-style: filled dot; text-emphasis-style: filled dot; }
 
@@ -210,11 +241,35 @@ pub fn strip_marks(info: &BookInfo, text: &str) -> String {
     a.render()
 }
 
+/// Additional editable Dublin Core fields, with standard roles for people and organisations.
+fn extra_metadata_xml(info: &BookInfo) -> String {
+    let mut meta = String::new();
+    for (i, field) in info.extra_metadata.iter().enumerate() {
+        if field.value.trim().is_empty() {
+            continue;
+        }
+        let id = format!("extra{:02}", i + 1);
+        let tag = field.property.tag();
+        meta.push_str(&format!("\n<dc:{tag} id=\"{id}\">{}</dc:{tag}>\n", meta_text(&field.value)));
+        if field.property.takes_role() && !field.role.trim().is_empty() {
+            meta.push_str(&format!("<meta refines=\"#{id}\" property=\"role\" scheme=\"marc:relators\">{}</meta>\n", esc(field.role.trim())));
+        }
+    }
+    meta
+}
+
 fn css(info: &BookInfo) -> String {
     let mut s = CSS.to_string();
     s.push_str(&format!("\n/* chosen in Utsushi */\nbody {{ line-height: {:.2}; }}\np.indent {{ text-indent: 1em; }}\n", info.line_height.clamp(1.2, 2.5)));
     if info.para_spacing == ParaSpacing::Small {
         s.push_str("p + p { margin-block-start: 0.5em; -webkit-margin-before: 0.5em; }\n");
+    }
+    if !info.custom_css.trim().is_empty() {
+        // Like the per-book customization area in the sample publisher stylesheets:
+        // user rules come last, so they can deliberately override the safe defaults.
+        s.push_str("\n/* Custom book styling (edited in Utsushi) */\n");
+        s.push_str(info.custom_css.trim());
+        s.push('\n');
     }
     s
 }
@@ -236,9 +291,25 @@ fn jpeg(img: &RgbImage, max_side: u32, quality: u8) -> Result<(Vec<u8>, u32, u32
         img
     };
     let mut buf = vec![];
-    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(40, 100));
-    enc.encode_image(img)?;
+    if quality == 0 {
+        // lossless: PNG, every pixel as scanned
+        use image::ImageEncoder;
+        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Best, image::codecs::png::FilterType::Adaptive);
+        enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)?;
+    } else {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(40, 100));
+        enc.encode_image(img)?;
+    }
     Ok((buf, img.width(), img.height()))
+}
+
+/// The quality given to the picture encoder: 0 asks for lossless PNG.
+fn pic_quality(info: &BookInfo) -> u8 {
+    if info.lossless_images {
+        0
+    } else {
+        info.image_quality
+    }
 }
 
 fn new_uuid() -> String {
@@ -268,6 +339,18 @@ struct Doc {
 
 pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Result<RgbImage>, progress: &dyn Fn(String)) -> Result<Written> {
     let info = &pr.info;
+    // every picture of a page goes through here: JPEG (or PNG when lossless), or JPEG XL
+    let transcoded = std::cell::Cell::new(0usize);
+    let encode = |i: usize| -> Result<(Vec<u8>, u32, u32)> {
+        if info.jxl_images {
+            let (b, w, h, how) = crate::jxl::page_to_jxl(&pr.pages[i], &|| load(i), info.lossless_images, info.image_quality, info.image_max)?;
+            if how == crate::jxl::JxlHow::JpegTranscoded {
+                transcoded.set(transcoded.get() + 1);
+            }
+            return Ok((b, w, h));
+        }
+        jpeg(&load(i)?, info.image_max, pic_quality(info))
+    };
     let v = info.vertical;
     let title = if info.title.trim().is_empty() { "無題".to_string() } else { info.title.trim().to_string() };
     let tcy = info.auto_tcy && v;
@@ -280,15 +363,15 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     let mut cover_name = None;
     if let Some(ci) = book.cover {
         progress("Preparing the cover".into());
-        let (bytes, w, h) = jpeg(&load(ci)?, info.image_max, info.image_quality)?;
+        let (bytes, w, h) = encode(ci)?;
         images.push(("cover.jpg".into(), bytes));
         cover_name = Some("cover.jpg");
         docs.push(Doc { id: "p-cover".into(), href: "xhtml/p-cover.xhtml".into(), body: xhtml(&title, "p-cover", v, &svg_page("cover.jpg", w, h), Some((w, h))), props: FIXED_CENTER });
         nav.push(("表紙".into(), "xhtml/p-cover.xhtml".into()));
     }
     // a page that is only a picture of a scanned page
-    let mut picture = |images: &mut Vec<(String, Vec<u8>)>, page: usize, id: String, name: String, title_attr: Option<(&str, &str)>, props: &'static str| -> Result<Doc> {
-        let (bytes, w, h) = jpeg(&load(page)?, info.image_max, info.image_quality)?;
+    let picture = |images: &mut Vec<(String, Vec<u8>)>, page: usize, id: String, name: String, title_attr: Option<(&str, &str)>, props: &'static str| -> Result<Doc> {
+        let (bytes, w, h) = encode(page)?;
         images.push((name.clone(), bytes));
         let mut body = xhtml(&title, "p-image", v, &svg_page(&name, w, h), Some((w, h)));
         if let Some((anchor, t)) = title_attr {
@@ -414,7 +497,7 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
                     pic_n += 1;
                     progress(format!("Adding picture {pic_n}"));
                     let name = format!("i-{:03}.jpg", pic_n);
-                    let (bytes, w, h) = jpeg(&load(*page)?, info.image_max, info.image_quality)?;
+                    let (bytes, w, h) = encode(*page)?;
                     images.push((name.clone(), bytes));
                     let id = format!("p-image-{:03}", pic_n);
                     let props = if w > h { FIXED_CENTER } else { "rendition:layout-pre-paginated" };
@@ -509,15 +592,15 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     // navigation document and NCX
     let nav_doc = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE html>\n<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\" xml:lang=\"ja\">\n<head>\n<meta charset=\"UTF-8\"/>\n<title>Navigation</title>\n</head>\n<body>\n\n<nav epub:type=\"toc\" id=\"toc\">\n<h1>Navigation</h1>\n<ol>\n{}</ol>\n</nav>\n\n<nav epub:type=\"landmarks\" id=\"guide\" hidden=\"\">\n<h1>Guide</h1>\n<ol>\n{}<li><a epub:type=\"bodymatter\" href=\"{}\">本文</a></li>\n</ol>\n</nav>\n\n</body>\n</html>\n",
-        nav.iter().map(|(t, h)| format!("<li><a href=\"{}\">{}</a></li>\n", esc(h), esc(t))).collect::<String>(),
+        nav.iter().map(|(t, h)| format!("<li><a href=\"{}\">{}</a></li>\n", esc(h), meta_text(t))).collect::<String>(),
         if cover_name.is_some() { "<li><a epub:type=\"cover\" href=\"xhtml/p-cover.xhtml\">表紙</a></li>\n" } else { "" },
         docs.iter().find(|d| d.id.starts_with("p-0")).map(|d| d.href.clone()).unwrap_or_else(|| "xhtml/p-colophon.xhtml".into())
     );
     let uuid = if info.identifier.trim().is_empty() { new_uuid() } else { info.identifier.trim().to_string() };
     let ncx = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ncx xmlns=\"http://www.daisy.org/z3986/2005/ncx/\" version=\"2005-1\">\n<head>\n<meta name=\"dtb:uid\" content=\"urn:uuid:{uuid}\"/>\n<meta name=\"dtb:depth\" content=\"1\"/>\n<meta name=\"dtb:totalPageCount\" content=\"0\"/>\n<meta name=\"dtb:maxPageNumber\" content=\"0\"/>\n</head>\n<docTitle><text>{}</text></docTitle>\n<navMap>\n{}</navMap>\n</ncx>\n",
-        esc(&title),
-        nav.iter().enumerate().map(|(i, (t, h))| format!("<navPoint id=\"nav-{0}\" playOrder=\"{0}\"><navLabel><text>{1}</text></navLabel><content src=\"{2}\"/></navPoint>\n", i + 1, esc(t), esc(h))).collect::<String>()
+        meta_text(&title),
+        nav.iter().enumerate().map(|(i, (t, h))| format!("<navPoint id=\"nav-{0}\" playOrder=\"{0}\"><navLabel><text>{1}</text></navLabel><content src=\"{2}\"/></navPoint>\n", i + 1, meta_text(t), esc(h))).collect::<String>()
     );
     // package document
     let modified = {
@@ -529,21 +612,22 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     };
     let mut meta = format!(
         "<!-- 作品名 -->\n<dc:title id=\"title\">{}</dc:title>\n",
-        esc(&title)
+        meta_text(&title)
     );
     if !info.title_kana.is_empty() {
-        meta.push_str(&format!("<meta refines=\"#title\" property=\"file-as\">{}</meta>\n", esc(&info.title_kana)));
+        meta.push_str(&format!("<meta refines=\"#title\" property=\"file-as\">{}</meta>\n", meta_text(&info.title_kana)));
     }
     if !info.author.is_empty() {
-        meta.push_str(&format!("\n<!-- 著者名 -->\n<dc:creator id=\"creator01\">{}</dc:creator>\n<meta refines=\"#creator01\" property=\"role\" scheme=\"marc:relators\">aut</meta>\n", esc(&info.author)));
+        meta.push_str(&format!("\n<!-- 著者名 -->\n<dc:creator id=\"creator01\">{}</dc:creator>\n<meta refines=\"#creator01\" property=\"role\" scheme=\"marc:relators\">aut</meta>\n", meta_text(&info.author)));
         if !info.author_kana.is_empty() {
-            meta.push_str(&format!("<meta refines=\"#creator01\" property=\"file-as\">{}</meta>\n", esc(&info.author_kana)));
+            meta.push_str(&format!("<meta refines=\"#creator01\" property=\"file-as\">{}</meta>\n", meta_text(&info.author_kana)));
         }
         meta.push_str("<meta refines=\"#creator01\" property=\"display-seq\">1</meta>\n");
     }
     if !info.publisher.is_empty() {
-        meta.push_str(&format!("\n<!-- 出版社名 -->\n<dc:publisher id=\"publisher\">{}</dc:publisher>\n", esc(&info.publisher)));
+        meta.push_str(&format!("\n<!-- 出版社名 -->\n<dc:publisher id=\"publisher\">{}</dc:publisher>\n", meta_text(&info.publisher)));
     }
+    meta.push_str(&extra_metadata_xml(info));
     meta.push_str(&format!(
         "\n<!-- 言語 -->\n<dc:language>{}</dc:language>\n\n<!-- ファイルid -->\n<dc:identifier id=\"unique-id\">urn:uuid:{uuid}</dc:identifier>\n\n<!-- 更新日 -->\n<meta property=\"dcterms:modified\">{modified}</meta>\n\n<!-- レンダリング指定 -->\n<meta property=\"rendition:layout\">reflowable</meta>\n<meta property=\"rendition:orientation\">auto</meta>\n<meta property=\"rendition:spread\">auto</meta>\n\n<!-- etc. -->\n<meta property=\"ebpaj:guide-version\">1.1.3</meta>\n<meta property=\"ibooks:specified-fonts\">true</meta>\n",
         esc(if info.language.is_empty() { "ja" } else { &info.language })
@@ -551,11 +635,29 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     if cover_name.is_some() {
         meta.push_str("<meta name=\"cover\" content=\"cover\"/>\n");
     }
+    // PNG (lossless) and JPEG XL pictures: give them their own file name everywhere
+    let ext = if info.jxl_images { Some(".jxl") } else if info.lossless_images { Some(".png") } else { None };
+    if let Some(ext) = ext {
+        for (name, _) in images.iter_mut() {
+            *name = name.replace(".jpg", ext);
+        }
+        for d in docs.iter_mut() {
+            if d.body.contains("../image/") {
+                d.body = d.body.replace(".jpg\"/>", &format!("{ext}\"/>"));
+            }
+        }
+    }
     let mut manifest = String::from("<!-- navigation -->\n<item media-type=\"application/xhtml+xml\" id=\"toc\" href=\"navigation-documents.xhtml\" properties=\"nav\"/>\n<item media-type=\"application/x-dtbncx+xml\" id=\"ncx\" href=\"toc.ncx\"/>\n\n<!-- style -->\n<item media-type=\"text/css\" id=\"book-style\" href=\"style/book-style.css\"/>\n\n<!-- image -->\n");
     for (name, _) in &images {
-        let id = name.trim_end_matches(".jpg");
-        let props = if name == "cover.jpg" { " properties=\"cover-image\"" } else { "" };
-        manifest.push_str(&format!("<item media-type=\"image/jpeg\" id=\"{id}\" href=\"image/{name}\"{props}/>\n"));
+        let id = name.trim_end_matches(".jpg").trim_end_matches(".png").trim_end_matches(".jxl");
+        let props = if id == "cover" { " properties=\"cover-image\"" } else { "" };
+        manifest.push_str(&format!("<item media-type=\"{}\" id=\"{id}\" href=\"image/{name}\"{props}/>\n", if name.ends_with(".png") {
+            "image/png"
+        } else if name.ends_with(".jxl") {
+            "image/jxl"
+        } else {
+            "image/jpeg"
+        }));
     }
     manifest.push_str("\n<!-- xhtml -->\n");
     for d in &docs {
@@ -613,7 +715,7 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     z.finish()?;
     std::fs::rename(&tmp, out)?;
     let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
-    Ok(Written { files: docs.len() + images.len() + 6, chapters: book.chapters.len(), pictures: images.len(), bytes })
+    Ok(Written { files: docs.len() + images.len() + 6, chapters: book.chapters.len(), pictures: images.len(), bytes, jxl_transcoded: transcoded.get() })
 }
 
 /// The whole book as one HTML page: each paragraph a <p>, spoken lines on their own,
@@ -676,11 +778,62 @@ mod tests {
     fn inline_markup() {
         assert_eq!(inline("｜鼓膜《こ・まく》だ!?", true), "<ruby>鼓<rt>こ</rt>膜<rt>まく</rt></ruby>だ<span class=\"tcy\">!?</span>");
         assert_eq!(inline("第12話", true), "第<span class=\"tcy\">12</span>話");
+        assert_eq!(inline("本当?", true), "本当<span class=\"upright\">？</span>");
+        assert_eq!(inline("本当？", true), "本当<span class=\"upright\">？</span>");
+        assert_eq!(inline("What?", true), "What<span class=\"upright\">？</span>");
+        assert_eq!(inline("本当?", false), "本当?");
+        assert!(css(&BookInfo::default()).contains("text-orientation: upright"));
         assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(meta_text("15"), "１５");
+        assert_eq!(meta_text("1.5"), "１．５");
+        assert_eq!(meta_text("第15話"), "第15話");
+        assert_eq!(meta_text("雨の図書館"), "雨の図書館");
+        assert_eq!(meta_text("true"), "ｔｒｕｅ");
         let mut info = BookInfo::default();
         info.indent_style = IndentStyle::Css;
         assert_eq!(paragraph(&info, "　雨"), (" class=\"indent\"", "雨".to_string()));
         info.keep_ruby = false;
         assert_eq!(paragraph(&info, "「｜鼓膜《こまく》」"), ("", "「鼓膜」".to_string()));
+    }
+
+    #[test]
+    fn export_preserves_corrected_punctuation_and_uprights_question_marks() {
+        let mut pr = Project::default();
+        let page_id = pr.new_id();
+        let mut page = Page::new(page_id, PageSource::Sample(1));
+        page.status = PageStatus::Read;
+        let line_id = pr.new_id();
+        let mut line = Line::new(line_id, BBox::new(10.0, 10.0, 40.0, 300.0), true);
+        line.text = "それは…彼は───走った。本当?".into();
+        line.new_paragraph = Some(true);
+        page.lines.push(line);
+        pr.pages.push(page);
+
+        let book = crate::structure::build(&pr);
+        let html = html(&pr, &book);
+        assert!(html.contains("それは…彼は───走った。本当<span class=\"upright\">？</span>"), "{html}");
+        assert!(!html.contains("それは……"), "{html}");
+        assert!(!html.contains("────"), "{html}");
+    }
+
+    #[test]
+    fn custom_css_and_credit_roles_reach_the_book() {
+        let mut info = BookInfo::default();
+        info.custom_css = "body { font-family: serif; }\n.midashi-1 { color: #333; }".into();
+        info.extra_metadata[0].value = "絵師 & Co".into();
+        info.extra_metadata[1].value = "挿絵 作者".into();
+        info.extra_metadata.push(MetadataField {
+            name: "Series".into(),
+            value: "A series".into(),
+            property: MetadataProperty::Relation,
+            role: String::new(),
+        });
+        let style = css(&info);
+        assert!(style.rfind("body { font-family: serif; }").unwrap() > style.find("chosen in Utsushi").unwrap());
+        let xml = extra_metadata_xml(&info);
+        assert!(xml.contains("<dc:contributor id=\"extra01\">絵師 &amp; Co</dc:contributor>"));
+        assert!(xml.contains("refines=\"#extra01\" property=\"role\" scheme=\"marc:relators\">art</meta>"));
+        assert!(xml.contains("refines=\"#extra02\" property=\"role\" scheme=\"marc:relators\">ill</meta>"));
+        assert!(xml.contains("<dc:relation id=\"extra03\">A series</dc:relation>"));
     }
 }
