@@ -7,11 +7,12 @@
 
 use crate::app::*;
 use crate::model::*;
-use eframe::egui::{self, Key, Modifiers as M, RichText, Vec2};
+use eframe::egui::{self, Key, Modifiers as M, RichText, Stroke, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Cmd {
     View(Mode),
+    CommandPalette,
     ReadPage,
     ReadUnread,
     RereadPage,
@@ -33,86 +34,182 @@ pub enum Cmd {
     ToggleOnlyUnchecked,
     Alternatives,
     PageCorrect,
+    FirstPage,
     NextPage,
     PrevPage,
+    LastPage,
     NextToCheck,
+    ConfirmNext,
+    EditLine,
+    DeleteSelection,
+    ToggleParagraph,
+    Ruby,
+    Emphasis,
+    SplitCursor,
     RubyCheck,
+    RubyPerKanji,
+    RubyWhole,
+    ZoomIn,
+    ZoomInAlternate,
+    ZoomOut,
+    FitPage,
+    FocusBox,
     CutTool,
     CutGaps,
+    TightenSelected,
     TightenPage,
+    ExpandSelected,
+    ExpandSelectedAlt,
+    ExpandPage,
+    ShrinkSelected,
+    UniformSelected,
+    UniformPage,
     InferRuby,
     SplitRubyPage,
     SplitRubyBook,
     GuessTypes,
     TidyBook,
+    RemoveRubyBoxes,
+    Profiles,
     MarkBook,
     SplitSpreads,
     Join,
     JoinAxis,
     OrderTool,
     AutoOrder,
+    MoveEarlier,
+    MoveLater,
     SelectAll,
     ClearBoxes,
+    FineSteps,
+    WorkflowStart,
+    WorkflowContinue,
     PageType(PageRole),
     LineKind(LineKind),
 }
 
-/// Every command, with its name and the keys that run it.
-pub fn commands() -> Vec<(Cmd, String, &'static str)> {
-    let mut v: Vec<(Cmd, String, &'static str)> = vec![
-        (Cmd::View(Mode::Page), "Go to the Page view".into(), "Ctrl+1"),
-        (Cmd::View(Mode::Check), "Go to the Check view".into(), "Ctrl+2"),
-        (Cmd::View(Mode::Layout), "Go to the Layout view".into(), "Ctrl+3"),
-        (Cmd::View(Mode::Book), "Go to the Book view".into(), "Ctrl+4"),
-        (Cmd::ReadPage, "Read this page".into(), "F5"),
-        (Cmd::ReadUnread, "Read every unread page".into(), "Shift+F5"),
-        (Cmd::RereadPage, "Re-read this page's lines without detection (keep boxes)".into(), "Ctrl+F5"),
-        (Cmd::RereadAll, "Re-read all lines in the book without detection (keep boxes)".into(), "Ctrl+Shift+F5"),
-        (Cmd::LinkRubyBook, "Link all ruby readings to their lines in the whole book".into(), ""),
-        (Cmd::Stop, "Stop reading".into(), ""),
-        (Cmd::Save, "Save the project".into(), "Ctrl+S"),
-        (Cmd::ExportEpub, "Export EPUB".into(), "Ctrl+Shift+E"),
-        (Cmd::ExportHtml, "Export HTML".into(), ""),
-        (Cmd::ExportText, "Export text (Aozora Bunko)".into(), ""),
-        (Cmd::Undo, "Undo".into(), "Ctrl+Z"),
-        (Cmd::Find, "Find and replace".into(), "Ctrl+F"),
-        (Cmd::Settings, "Settings".into(), ""),
-        (Cmd::Keys, "Keyboard keys".into(), "F1"),
-        (Cmd::UnsureList, "Unsure lines in the whole book (search by confidence)".into(), "Ctrl+U"),
-        (Cmd::NextUnsure, "Next unsure line in the book".into(), "N"),
-        (Cmd::PrevUnsure, "Previous unsure line in the book".into(), "Shift+N"),
-        (Cmd::ToggleLowFilter, "Show only unsure lines (below the confidence limit)".into(), "L"),
-        (Cmd::ToggleOnlyUnchecked, "Show only unchecked lines".into(), ""),
-        (Cmd::Alternatives, "Other guesses for the unsure characters".into(), "Q"),
-        (Cmd::PageCorrect, "Mark the whole page correct".into(), ""),
-        (Cmd::NextPage, "Next page".into(), "Page Down"),
-        (Cmd::PrevPage, "Previous page".into(), "Page Up"),
-        (Cmd::NextToCheck, "Next page waiting to be checked".into(), "Ctrl+Page Down"),
-        (Cmd::RubyCheck, "Check lines / check ruby".into(), "Tab"),
-        (Cmd::CutTool, "Cutting tool".into(), "S"),
-        (Cmd::CutGaps, "Cut the selected box at its gaps".into(), "G"),
-        (Cmd::TightenPage, "Tighten every box on this page".into(), "Shift+T"),
-        (Cmd::InferRuby, "Infer ruby on this page".into(), "R"),
-        (Cmd::SplitRubyPage, "Split ruby per character on this page".into(), ""),
-        (Cmd::SplitRubyBook, "Split ruby per character in the whole book".into(), ""),
-        (Cmd::GuessTypes, "Guess page types".into(), ""),
-        (Cmd::TidyBook, "Tidy punctuation in the whole book".into(), ""),
-        (Cmd::MarkBook, "Find page numbers, headers and chapter titles".into(), ""),
-        (Cmd::SplitSpreads, "Split two-page spreads…".into(), ""),
-        (Cmd::Join, "Join the picked boxes (or the selected one with the next)".into(), "J"),
-        (Cmd::JoinAxis, "Join every box below in this column / along this row".into(), "Shift+J"),
-        (Cmd::OrderTool, "Set the reading order by clicking boxes".into(), "O"),
-        (Cmd::AutoOrder, "Sort the reading order automatically again".into(), ""),
-        (Cmd::SelectAll, "Pick every box on this page".into(), "Ctrl+A"),
-        (Cmd::ClearBoxes, "Remove every box on this page".into(), ""),
+pub struct CommandSpec {
+    pub cmd: Cmd,
+    pub id: String,
+    pub name: String,
+    pub default: &'static str,
+}
+
+fn command(cmd: Cmd, id: &str, name: impl Into<String>, default: &'static str) -> CommandSpec {
+    CommandSpec { cmd, id: id.into(), name: name.into(), default }
+}
+
+/// Every command, its stable id for saved settings, and its built-in shortcut.
+pub fn commands() -> Vec<CommandSpec> {
+    let mut v = vec![
+        command(Cmd::View(Mode::Page), "view_page", "Go to the Page view", "Ctrl+1"),
+        command(Cmd::View(Mode::Check), "view_check", "Go to the Check view", "Ctrl+2"),
+        command(Cmd::View(Mode::Layout), "view_layout", "Go to the Layout view", "Ctrl+3"),
+        command(Cmd::View(Mode::Book), "view_book", "Go to the Book view", "Ctrl+4"),
+        command(Cmd::CommandPalette, "command_palette", "Search every command", "Ctrl+P"),
+        command(Cmd::ReadPage, "read_page", "Read this page", "F5"),
+        command(Cmd::ReadUnread, "read_unread", "Read every unread page", "Shift+F5"),
+        command(Cmd::RereadPage, "reread_page", "Re-read this page's lines without detection (keep boxes)", "Ctrl+F5"),
+        command(Cmd::RereadAll, "reread_all", "Re-read all lines in the book without detection (keep boxes)", "Ctrl+Shift+F5"),
+        command(Cmd::LinkRubyBook, "link_ruby_book", "Link all ruby readings to their lines in the whole book", ""),
+        command(Cmd::Stop, "stop_reading", "Stop reading", ""),
+        command(Cmd::Save, "save", "Save the project", "Ctrl+S"),
+        command(Cmd::ExportEpub, "export_epub", "Export EPUB", "Ctrl+Shift+E"),
+        command(Cmd::ExportHtml, "export_html", "Export HTML", ""),
+        command(Cmd::ExportText, "export_text", "Export text (Aozora Bunko)", ""),
+        command(Cmd::Undo, "undo", "Undo", "Ctrl+Z"),
+        command(Cmd::Find, "find", "Find and replace", "Ctrl+F"),
+        command(Cmd::Settings, "settings", "Settings", ""),
+        command(Cmd::Keys, "keyboard_keys", "Keyboard shortcuts", "F1"),
+        command(Cmd::UnsureList, "unsure_list", "Unsure lines in the whole book (search by confidence)", "Ctrl+U"),
+        command(Cmd::NextUnsure, "next_unsure", "Next unsure line in the book", "N"),
+        command(Cmd::PrevUnsure, "prev_unsure", "Previous unsure line in the book", "Shift+N"),
+        command(Cmd::ToggleLowFilter, "toggle_low_filter", "Show only unsure lines (below the confidence limit)", "L"),
+        command(Cmd::ToggleOnlyUnchecked, "toggle_unchecked", "Show only unchecked lines", ""),
+        command(Cmd::Alternatives, "alternatives", "Other guesses for the unsure characters", "Q"),
+        command(Cmd::PageCorrect, "page_correct", "Mark the whole page correct", ""),
+        command(Cmd::FirstPage, "first_page", "First page", "Home"),
+        command(Cmd::NextPage, "next_page", "Next page", "Page Down"),
+        command(Cmd::PrevPage, "prev_page", "Previous page", "Page Up"),
+        command(Cmd::LastPage, "last_page", "Last page", "End"),
+        command(Cmd::NextToCheck, "next_to_check", "Next page waiting to be checked", "Ctrl+Page Down"),
+        command(Cmd::ConfirmNext, "confirm_next", "Line is correct; go to the next one", "Enter"),
+        command(Cmd::EditLine, "edit_line", "Edit the selected line", "F2"),
+        command(Cmd::DeleteSelection, "delete_selection", "Remove the selected line or zone", "Delete"),
+        command(Cmd::ToggleParagraph, "toggle_paragraph", "Cycle paragraph start: automatic / yes / no", "P"),
+        command(Cmd::Ruby, "add_ruby", "Add or edit ruby on the selected characters", "Ctrl+R"),
+        command(Cmd::Emphasis, "emphasis", "Apply automatic emphasis marks to the selected characters", "Ctrl+E"),
+        command(Cmd::SplitCursor, "split_cursor", "Split the line at the text cursor", "Ctrl+K"),
+        command(Cmd::RubyCheck, "ruby_check", "Check lines / check ruby", "Tab"),
+        command(Cmd::RubyPerKanji, "ruby_per_kanji", "Ruby check: one reading per kanji", "M"),
+        command(Cmd::RubyWhole, "ruby_whole", "Ruby check: one reading for the whole word", "W"),
+        command(Cmd::ZoomIn, "zoom_in", "Zoom in", "="),
+        command(Cmd::ZoomInAlternate, "zoom_in_alternate", "Zoom in (additional key)", "+"),
+        command(Cmd::ZoomOut, "zoom_out", "Zoom out", "Minus"),
+        command(Cmd::FitPage, "fit_page", "Fit the whole page", "0"),
+        command(Cmd::FocusBox, "focus_box", "Zoom to the selected line", "F"),
+        command(Cmd::CutTool, "cut_tool", "Cutting tool", "S"),
+        command(Cmd::CutGaps, "cut_gaps", "Cut the selected box at its gaps", "G"),
+        command(Cmd::TightenSelected, "tighten_selected", "Tighten the selected box", "T"),
+        command(Cmd::TightenPage, "tighten_page", "Tighten every box on this page", "Shift+T"),
+        command(Cmd::ExpandSelected, "expand_selected", "Expand the selected box on all four sides", "E"),
+        command(Cmd::ExpandSelectedAlt, "expand_selected_alt", "Expand the selected box (additional key)", "]"),
+        command(Cmd::ExpandPage, "expand_page", "Expand every box on this page", "Shift+E"),
+        command(Cmd::ShrinkSelected, "shrink_selected", "Shrink the selected box on all four sides", "["),
+        command(Cmd::UniformSelected, "uniform_selected", "Match the selected box to the usual line thickness", "U"),
+        command(Cmd::UniformPage, "uniform_page", "Match every body line to the usual line thickness", "Shift+U"),
+        command(Cmd::InferRuby, "infer_ruby", "Infer ruby on this page", "R"),
+        command(Cmd::SplitRubyPage, "split_ruby_page", "Split ruby per character on this page", ""),
+        command(Cmd::SplitRubyBook, "split_ruby_book", "Split ruby per character in the whole book", ""),
+        command(Cmd::GuessTypes, "guess_types", "Guess page types", ""),
+        command(Cmd::TidyBook, "tidy_book", "Tidy punctuation in the whole book", ""),
+        command(Cmd::RemoveRubyBoxes, "remove_ruby_boxes", "Remove every furigana box on this page", ""),
+        command(Cmd::Profiles, "profiles", "Profiles (named sets of settings)…", ""),
+        command(Cmd::MarkBook, "mark_book", "Find page numbers, headers and chapter titles", ""),
+        command(Cmd::SplitSpreads, "split_spreads", "Split two-page spreads…", ""),
+        command(Cmd::Join, "join", "Join the picked boxes (or the selected one with the next)", "J"),
+        command(Cmd::JoinAxis, "join_axis", "Join every box below in this column / along this row", "Shift+J"),
+        command(Cmd::OrderTool, "order_tool", "Set the reading order by clicking boxes", "O"),
+        command(Cmd::AutoOrder, "auto_order", "Sort the reading order automatically again", ""),
+        command(Cmd::MoveEarlier, "move_earlier", "Move the selected line earlier in reading order", ","),
+        command(Cmd::MoveLater, "move_later", "Move the selected line later in reading order", "."),
+        command(Cmd::SelectAll, "select_all", "Pick every box on this page (in the Check view: select the line's text)", "Ctrl+A"),
+        command(Cmd::ClearBoxes, "clear_boxes", "Remove every box on this page", ""),
+        command(Cmd::WorkflowStart, "workflow_start", "Run the page workflow on this page", "Ctrl+W"),
+        command(Cmd::WorkflowContinue, "workflow_continue", "Workflow: done with this step, continue", "Ctrl+Enter"),
+        command(Cmd::FineSteps, "fine_steps", "Fine box steps: arrow keys move a box edge 1 pixel at a time (on/off)", "X"),
     ];
     for r in PageRole::ALL {
-        v.push((Cmd::PageType(r), format!("Page type: {}", r.label()), ""));
+        v.push(command(Cmd::PageType(r), &format!("page_type_{}", r as usize), format!("Page type: {}", r.label()), ""));
     }
     for (i, k) in LineKind::ALL.iter().enumerate() {
-        v.push((Cmd::LineKind(*k), format!("Line type: {}", k.label()), ["1", "2", "3", "4", "5", "6", "7", "8", "9"][i]));
+        v.push(command(Cmd::LineKind(*k), &format!("line_kind_{i}"), format!("Line type: {}", k.label()), ["1", "2", "3", "4", "5", "6", "7", "8", "9"][i]));
     }
     v
+}
+
+pub fn command_shortcut(settings: &AppSettings, spec: &CommandSpec) -> Option<crate::shortcuts::Shortcut> {
+    crate::shortcuts::binding_or_default(&settings.shortcuts, &spec.id, spec.default)
+}
+
+/// Assign a key and clear it from any other command. Returns the old command's name.
+pub fn assign_shortcut(settings: &mut AppSettings, specs: &[CommandSpec], id: &str, shortcut: crate::shortcuts::Shortcut) -> Option<String> {
+    let mut moved = None;
+    for c in specs {
+        if c.id != id && command_shortcut(settings, c) == Some(shortcut) {
+            moved = Some(c.name.clone());
+            settings.shortcuts.insert(c.id.clone(), None);
+        }
+    }
+    settings.shortcuts.insert(id.to_string(), Some(shortcut));
+    moved
+}
+
+impl App {
+    /// Current label for buttons and hover help; blank when the person unassigned the key.
+    pub fn key_label(&self, id: &str) -> String {
+        commands().iter().find(|c| c.id == id).and_then(|c| command_shortcut(&self.settings, c)).map(|s| s.label()).unwrap_or_default()
+    }
 }
 
 #[derive(Default)]
@@ -190,6 +287,7 @@ impl App {
         if let Some(&(pi, id)) = pick {
             self.go_page(pi);
             self.sel = Some(id);
+            self.reveal_selection = true;
             if self.mode != Mode::Page && self.mode != Mode::Check {
                 self.mode = Mode::Check;
             }
@@ -200,6 +298,7 @@ impl App {
     pub fn run(&mut self, ctx: &egui::Context, c: Cmd) {
         match c {
             Cmd::View(m) => self.mode = m,
+            Cmd::CommandPalette => self.palette = Some(Palette { just_opened: true, ..Default::default() }),
             Cmd::ReadPage => {
                 if !self.worker.is_busy() {
                     self.read_pages(vec![self.cur]);
@@ -249,12 +348,85 @@ impl App {
                 }
                 self.changed();
             }
+            Cmd::FirstPage => self.go_page(0),
             Cmd::NextPage => self.go_page((self.cur + 1).min(self.pr.pages.len().saturating_sub(1))),
             Cmd::PrevPage => self.go_page(self.cur.saturating_sub(1)),
+            Cmd::LastPage => self.go_page(self.pr.pages.len().saturating_sub(1)),
             Cmd::NextToCheck => self.next_unchecked_page(),
+            Cmd::ConfirmNext => {
+                let keep_editing = ctx.egui_wants_keyboard_input();
+                self.confirm_and_next();
+                if keep_editing {
+                    self.focus_editor = true;
+                }
+            }
+            Cmd::EditLine => self.focus_editor = true,
+            Cmd::DeleteSelection => self.delete_selection(),
+            Cmd::ToggleParagraph => {
+                if let Some(l) = self.sel_line_mut() {
+                    l.new_paragraph = match l.new_paragraph {
+                        None => Some(true),
+                        Some(true) => Some(false),
+                        Some(false) => None,
+                    };
+                    self.changed();
+                }
+            }
+            Cmd::Ruby => {
+                if self.mode == Mode::Check && self.check_ruby {
+                    let item = self.page().map(crate::checkview::ruby_items).unwrap_or_default().into_iter().find(|it| Some(it.key()) == self.ruby_sel);
+                    if let Some(it) = item {
+                        if !it.loose() {
+                            self.open_ruby_range(it.line_id, it.a, it.b, it.reading.clone());
+                        }
+                    }
+                } else {
+                    self.open_ruby();
+                }
+            }
+            Cmd::Emphasis => self.wrap_emphasis(Some(EmphasisStyle::Auto)),
+            Cmd::SplitCursor => self.split_at_text_cursor(),
             Cmd::RubyCheck => {
                 self.mode = Mode::Check;
                 self.check_ruby = !self.check_ruby;
+            }
+            Cmd::RubyPerKanji | Cmd::RubyWhole => {
+                if self.mode == Mode::Check && self.check_ruby {
+                    let item = self.page().map(crate::checkview::ruby_items).unwrap_or_default().into_iter().find(|it| Some(it.key()) == self.ruby_sel);
+                    if let Some(it) = item {
+                        if matches!(c, Cmd::RubyPerKanji) {
+                            self.ruby_per_kanji(&it);
+                        } else {
+                            self.ruby_whole(&it);
+                        }
+                    }
+                }
+            }
+            Cmd::ZoomIn | Cmd::ZoomInAlternate | Cmd::ZoomOut => {
+                let factor = if self.mode == Mode::Check {
+                    if matches!(c, Cmd::ZoomOut) { 1.0 / 1.2 } else { 1.2 }
+                } else if matches!(c, Cmd::ZoomOut) {
+                    1.0 / 1.25
+                } else {
+                    1.25
+                };
+                if self.mode == Mode::Check {
+                    self.settings.check_zoom = (self.settings.check_zoom * factor).clamp(0.3, 5.0);
+                    self.settings.save();
+                } else {
+                    self.zoom = (self.zoom * factor).clamp(0.3, 16.0);
+                }
+            }
+            Cmd::FitPage => {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+            Cmd::FocusBox => {
+                if self.mode == Mode::Check {
+                    self.reveal_selection = true;
+                } else {
+                    self.zoom_selection = true;
+                }
             }
             Cmd::CutTool => {
                 self.split_tool = !self.split_tool;
@@ -264,12 +436,35 @@ impl App {
                 }
             }
             Cmd::CutGaps => self.split_selected_at_gaps(),
+            Cmd::TightenSelected => {
+                if self.sel.is_some() {
+                    self.tighten_selected_box(ctx);
+                } else {
+                    self.tighten_page_boxes(ctx);
+                }
+            }
             Cmd::TightenPage => self.tighten_page_boxes(ctx),
+            Cmd::ExpandSelected | Cmd::ExpandSelectedAlt => self.expand_selected_box(8.0),
+            Cmd::ExpandPage => self.expand_page_boxes(8.0),
+            Cmd::ShrinkSelected => self.expand_selected_box(-8.0),
+            Cmd::UniformSelected => {
+                if self.sel.is_some() {
+                    self.uniform_thickness_selected();
+                } else {
+                    self.uniform_thickness_page();
+                }
+            }
+            Cmd::UniformPage => self.uniform_thickness_page(),
             Cmd::InferRuby => self.infer_ruby_page(ctx),
             Cmd::SplitRubyPage => self.split_ruby_auto(false),
             Cmd::SplitRubyBook => self.split_ruby_auto(true),
             Cmd::GuessTypes => self.start_page_survey(true),
             Cmd::TidyBook => self.tidy_book(),
+            Cmd::RemoveRubyBoxes => {
+                let n = self.remove_ruby_boxes();
+                self.notify(format!("Removed {n} furigana box(es) from this page."));
+            }
+            Cmd::Profiles => self.show_profiles = true,
             Cmd::MarkBook => self.mark_book_auto(),
             Cmd::SplitSpreads => {
                 self.split_opts.open = true;
@@ -283,11 +478,30 @@ impl App {
                 self.split_tool = false;
             }
             Cmd::AutoOrder => self.auto_order(),
+            Cmd::MoveEarlier => self.move_in_order(-1),
+            Cmd::MoveLater => self.move_in_order(1),
             Cmd::SelectAll => {
-                self.mode = Mode::Page;
-                self.select_all_boxes();
+                if self.mode == Mode::Check && self.sel.is_some() && !self.check_ruby {
+                    // in the Check view: all the text of the line being checked
+                    self.focus_editor = true;
+                    self.select_all_text = true;
+                } else {
+                    self.mode = Mode::Page;
+                    self.select_all_boxes();
+                }
             }
             Cmd::ClearBoxes => self.clear_page_boxes(),
+            Cmd::WorkflowStart => self.start_workflow(ctx, false),
+            Cmd::WorkflowContinue => {
+                if self.workflow.is_some() {
+                    self.continue_workflow(ctx);
+                }
+            }
+            Cmd::FineSteps => {
+                self.settings.fine_steps = !self.settings.fine_steps;
+                self.settings.save();
+                self.notify(if self.settings.fine_steps { "Fine steps on: arrow keys move a box edge 1 pixel at a time".to_string() } else { format!("Fine steps off: arrow keys move a box edge {}", self.box_step_label()) });
+            }
             Cmd::PageType(r) => {
                 if let Some(p) = self.page_mut() {
                     p.role = r;
@@ -298,62 +512,164 @@ impl App {
             }
             Cmd::LineKind(k) => {
                 if self.sel.is_some() {
-                    self.set_kind(k);
+                    self.set_kind_selection(k);
                 }
             }
         }
     }
 
-    /// Keys that work everywhere (also while a text box has the focus, when they carry Ctrl
-    /// or are function keys).
+    /// Configurable command keys. A capture consumes the next complete key combination;
+    /// assigning it moves that combination away from any other command.
     pub fn global_keys(&mut self, ctx: &egui::Context) {
+        if self.capture_binding.is_some() {
+            let event = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+            });
+            if let Some((key, modifiers)) = event {
+                if key == Key::Escape {
+                    self.capture_binding = None;
+                } else {
+                    let shortcut = crate::shortcuts::Shortcut { key, command: modifiers.command, shift: modifiers.shift, alt: modifiers.alt };
+                    let id = self.capture_binding.take().unwrap();
+                    let specs = commands();
+                    let command_name = specs.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or(id.clone());
+                    let moved = assign_shortcut(&mut self.settings, &specs, &id, shortcut);
+                    self.settings.save();
+                    self.notify(if let Some(old) = moved {
+                        format!("{} → {} (moved from {})", shortcut.label(), command_name, old)
+                    } else {
+                        format!("{} → {}", shortcut.label(), command_name)
+                    });
+                }
+                // A captured key is settings input, never also an editor or canvas action.
+                ctx.input_mut(|i| i.events.clear());
+            }
+            return;
+        }
         let typing = ctx.egui_wants_keyboard_input();
-        let modal = self.palette.is_some() || self.unsure.is_some() || self.alt_pick.is_some() || self.ruby.is_some();
-        let mut todo: Vec<Cmd> = vec![];
+        let modal = self.modal_open() || self.ruby.is_some();
+        let specs = commands();
+        let bound: Vec<(Cmd, Option<crate::shortcuts::Shortcut>)> = specs.iter().map(|c| (c.cmd, command_shortcut(&self.settings, c))).collect();
+        let mut todo = vec![];
         ctx.input_mut(|i| {
-            if i.consume_key(M::COMMAND, Key::P) || i.consume_key(M::COMMAND | M::SHIFT, Key::P) {
-                self.palette = Some(Palette { just_opened: true, ..Default::default() });
-            }
-            if i.consume_key(M::COMMAND, Key::U) {
-                todo.push(Cmd::UnsureList);
-            }
-            for (k, m) in [(Key::Num1, Mode::Page), (Key::Num2, Mode::Check), (Key::Num3, Mode::Layout), (Key::Num4, Mode::Book)] {
-                if i.consume_key(M::COMMAND, k) {
-                    todo.push(Cmd::View(m));
+            for (cmd, shortcut) in bound {
+                let Some(shortcut) = shortcut else { continue };
+                let ruby_mode = self.mode == Mode::Check && self.check_ruby;
+                if (self.split_tool && matches!(cmd, Cmd::ConfirmNext))
+                    || (ruby_mode && matches!(cmd, Cmd::ConfirmNext | Cmd::DeleteSelection | Cmd::EditLine))
+                    || (self.mode == Mode::Layout && matches!(cmd, Cmd::DeleteSelection))
+                {
+                    continue;
                 }
-            }
-            if i.consume_key(M::NONE, Key::F1) {
-                todo.push(Cmd::Keys);
-            }
-            if i.consume_key(M::COMMAND | M::SHIFT, Key::F5) {
-                todo.push(Cmd::RereadAll);
-            } else if i.consume_key(M::COMMAND, Key::F5) {
-                todo.push(Cmd::RereadPage);
-            } else if i.consume_key(M::SHIFT, Key::F5) {
-                todo.push(Cmd::ReadUnread);
-            } else if i.consume_key(M::NONE, Key::F5) {
-                todo.push(Cmd::ReadPage);
-            }
-            if i.consume_key(M::COMMAND | M::SHIFT, Key::E) {
-                todo.push(Cmd::ExportEpub);
-            }
-            if !typing && !modal && matches!(self.mode, Mode::Page | Mode::Check) {
-                if i.consume_key(M::SHIFT, Key::N) {
-                    todo.push(Cmd::PrevUnsure);
-                } else if i.consume_key(M::NONE, Key::N) {
-                    todo.push(Cmd::NextUnsure);
+                if typing && !shortcut.works_while_typing() {
+                    continue;
                 }
-                if i.consume_key(M::NONE, Key::L) {
-                    todo.push(Cmd::ToggleLowFilter);
+                if modal && !shortcut.command {
+                    continue;
                 }
-                if i.consume_key(M::NONE, Key::Q) {
-                    todo.push(Cmd::Alternatives);
+                if shortcut.consume(i) {
+                    todo.push(cmd);
                 }
             }
         });
         for c in todo {
             self.run(ctx, c);
         }
+    }
+
+    /// Search, capture, clear and restore command shortcuts. Standard text-editing and
+    /// directional box gestures are listed separately because they are not command keys.
+    pub fn shortcuts_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Command shortcuts");
+        ui.label(RichText::new("Click a shortcut, then press the new key combination. Esc cancels capture. A moved combination is cleared from its old command.").small().color(MUTED));
+        ui.add_space(6.0);
+        let mut reset_all = false;
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.key_query).hint_text("Find a command or shortcut…").desired_width(310.0));
+            if ui.button("Restore all defaults").clicked() {
+                reset_all = true;
+            }
+        });
+        if reset_all {
+            self.settings.shortcuts.clear();
+            self.capture_binding = None;
+            self.settings.save();
+            self.notify("All command shortcuts restored to their defaults");
+        }
+        if let Some(id) = self.capture_binding.clone() {
+            let name = commands().iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or(id);
+            ui.add_space(6.0);
+            egui::Frame::new().fill(ACCENT.gamma_multiply(0.35)).stroke(Stroke::new(1.0, ACCENT)).corner_radius(5.0).inner_margin(egui::Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Press keys for “{name}”…")).strong());
+                    if ui.small_button("Cancel").clicked() {
+                        self.capture_binding = None;
+                    }
+                });
+            });
+        }
+        ui.add_space(6.0);
+        let query = self.key_query.to_lowercase();
+        let rows: Vec<(String, String, String, Option<crate::shortcuts::Shortcut>)> = commands()
+            .iter()
+            .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query) || command_shortcut(&self.settings, c).is_some_and(|s| s.label().to_lowercase().contains(&query)))
+            .map(|c| (c.id.clone(), c.name.clone(), c.default.to_string(), command_shortcut(&self.settings, c)))
+            .collect();
+        let mut capture = None;
+        let mut clear = None;
+        let mut restore = None;
+        egui::Grid::new("configurable-shortcuts").striped(true).num_columns(4).spacing([8.0, 5.0]).show(ui, |ui| {
+            for (id, name, default, shortcut) in rows {
+                ui.label(name).on_hover_text(if default.is_empty() { "No built-in shortcut".into() } else { format!("Built-in shortcut: {default}") });
+                let label = shortcut.map(|s| s.label()).unwrap_or_else(|| "＋ Assign".into());
+                let selected = self.capture_binding.as_deref() == Some(id.as_str());
+                if ui.add(egui::Button::new(label).min_size(Vec2::new(132.0, 22.0)).fill(if selected { ACCENT.gamma_multiply(0.65) } else { BG3 })).clicked() {
+                    capture = Some(id.clone());
+                }
+                if ui.small_button("Clear").on_hover_text("Leave this command without a keyboard shortcut").clicked() {
+                    clear = Some(id.clone());
+                }
+                if ui.small_button("↺").on_hover_text(if default.is_empty() { "Built in: unassigned".into() } else { format!("Restore built-in shortcut: {default}") }).clicked() {
+                    restore = Some(id.clone());
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(id) = capture {
+            self.capture_binding = Some(id);
+        }
+        if let Some(id) = clear {
+            self.settings.shortcuts.insert(id, None);
+            self.capture_binding = None;
+            self.settings.save();
+        }
+        if let Some(id) = restore {
+            self.settings.shortcuts.remove(&id);
+            self.capture_binding = None;
+            self.settings.save();
+        }
+        ui.add_space(10.0);
+        ui.separator();
+        ui.heading("Fixed editing gestures");
+        ui.label(RichText::new("These directional and mouse conveniences stay available alongside your command shortcuts.").small().color(MUTED));
+        egui::Grid::new("fixed-editing-keys").striped(true).show(ui, |ui| {
+            for (keys, description) in [
+                ("↑ ↓ ← →", "Previous / next line; move the text cursor normally while editing"),
+                ("Shift / Ctrl + arrows", "Push out / pull in one edge of the selected box"),
+                ("Alt + arrows", "Move the selected box (add Shift for a one-pixel move)"),
+                ("Ctrl+wheel", "Zoom around the pointer"),
+                ("Alt+← / Alt+→ (ruby window)", "Grow the selected ruby range; add Shift to shrink it"),
+                ("Esc", "Leave a text box, cancel capture, or stop the current tool"),
+                ("Ctrl+click / Shift+drag", "Pick several boxes; right/middle drag pans the scan"),
+            ] {
+                ui.label(RichText::new(keys).strong().monospace());
+                ui.label(description);
+                ui.end_row();
+            }
+        });
     }
 
     pub fn open_unsure(&mut self) {
@@ -391,7 +707,7 @@ impl App {
             an.chars.splice(start..end, new);
             let shift = |k: usize| if k >= end { (k as isize + delta).max(0) as usize } else { k };
             an.ruby = an.ruby.into_iter().map(|r| (if r.0 >= end { shift(r.0) } else { r.0 }, shift(r.1), r.2)).filter(|r| r.0 < r.1).collect();
-            an.emph = an.emph.into_iter().map(|e| (if e.0 >= end { shift(e.0) } else { e.0 }, shift(e.1))).filter(|e| e.0 < e.1).collect();
+            an.emph = an.emph.into_iter().map(|e| Emphasis { a: if e.a >= end { shift(e.a) } else { e.a }, b: shift(e.b), style: e.style }).filter(|e| e.a < e.b).collect();
             l.text = an.render();
             l.chars[t].ch = alt.to_string();
             l.chars[t].p = 1.0;
@@ -410,7 +726,13 @@ impl App {
     fn palette_window(&mut self, ctx: &egui::Context) {
         let Some(p) = self.palette.as_mut() else { return };
         let words: Vec<String> = p.query.to_lowercase().split_whitespace().map(|s| s.to_string()).collect();
-        let list: Vec<(Cmd, String, &'static str)> = commands().into_iter().filter(|(_, n, k)| words.iter().all(|w| n.to_lowercase().contains(w) || k.to_lowercase().contains(w))).collect();
+        let list: Vec<(Cmd, String, String)> = commands()
+            .iter()
+            .filter_map(|c| {
+                let keys = command_shortcut(&self.settings, c).map(|s| s.label()).unwrap_or_else(|| "Unassigned".into());
+                words.iter().all(|w| c.name.to_lowercase().contains(w) || keys.to_lowercase().contains(w)).then(|| (c.cmd, c.name.clone(), keys))
+            })
+            .collect();
         let (up, down, enter, esc) = ctx.input_mut(|i| (i.consume_key(M::NONE, Key::ArrowUp), i.consume_key(M::NONE, Key::ArrowDown), i.consume_key(M::NONE, Key::Enter), i.consume_key(M::NONE, Key::Escape)));
         if down {
             p.sel = (p.sel + 1).min(list.len().saturating_sub(1));
@@ -437,7 +759,7 @@ impl App {
                     let resp = ui.horizontal(|ui| {
                         let b = ui.selectable_label(on, name);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(*keys).small().monospace().color(MUTED));
+                            ui.label(RichText::new(keys.as_str()).small().monospace().color(MUTED));
                         });
                         b
                     });
@@ -524,6 +846,7 @@ impl App {
         if let Some((pi, id)) = go {
             self.go_page(pi);
             self.sel = Some(id);
+            self.reveal_selection = true;
             self.mode = Mode::Check;
             self.check_ruby = false;
         }
@@ -542,6 +865,7 @@ impl App {
         }
         let lim = self.low_limit().max(0.9);
         let unsure: Vec<usize> = (0..n).filter(|&i| line.chars[i].p < lim).collect();
+        let confirm = commands().iter().find(|c| c.id == "confirm_next").and_then(|c| command_shortcut(&self.settings, c));
         let (left, right, esc, enter, digit) = ctx.input_mut(|i| {
             let mut d = None;
             for (j, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].iter().enumerate() {
@@ -551,7 +875,7 @@ impl App {
             }
             let l = i.consume_key(M::NONE, Key::ArrowLeft) | i.consume_key(M::NONE, Key::ArrowUp);
             let r = i.consume_key(M::NONE, Key::ArrowRight) | i.consume_key(M::NONE, Key::ArrowDown);
-            (l, r, i.consume_key(M::NONE, Key::Escape), i.consume_key(M::NONE, Key::Enter), d)
+            (l, r, i.consume_key(M::NONE, Key::Escape), confirm.is_some_and(|s| s.consume(i)), d)
         });
         // arrows go through the unsure characters (every character when none is unsure)
         let stops: Vec<usize> = if unsure.is_empty() { (0..n).collect() } else { unsure.clone() };
@@ -624,6 +948,32 @@ mod tests {
         let q = find_by_confidence(&pr, 0.0, 1.0, "図書館", false);
         assert!(!q.is_empty() && q.iter().all(|f| f.3.contains("図書館")));
         // every command has a name, and the palette's search finds them
-        assert!(commands().iter().any(|c| c.1.contains("Read this page") && c.2 == "F5"));
+        assert!(commands().iter().any(|c| c.name.contains("Read this page") && c.default == "F5"));
+    }
+
+    #[test]
+    fn command_ids_and_default_shortcuts_are_stable_and_valid() {
+        let specs = commands();
+        let ids: std::collections::HashSet<&str> = specs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), specs.len(), "saved settings need unique command ids");
+        for c in &specs {
+            if !c.default.is_empty() {
+                assert!(crate::shortcuts::parse_shortcut(c.default).is_some(), "{} has an invalid default", c.id);
+            }
+        }
+        let mut settings = AppSettings::default();
+        let read = specs.iter().find(|c| c.id == "read_page").unwrap();
+        assert_eq!(command_shortcut(&settings, read).unwrap().label(), "F5");
+        settings.shortcuts.insert("read_page".into(), None);
+        assert_eq!(command_shortcut(&settings, read), None);
+        settings.shortcuts.remove("read_page");
+        assert_eq!(command_shortcut(&settings, read).unwrap().label(), "F5");
+
+        let save_shortcut = crate::shortcuts::parse_shortcut("Ctrl+S").unwrap();
+        let moved = assign_shortcut(&mut settings, &specs, "read_page", save_shortcut);
+        assert_eq!(moved.as_deref(), Some("Save the project"));
+        assert_eq!(command_shortcut(&settings, read), Some(save_shortcut));
+        let save = specs.iter().find(|c| c.id == "save").unwrap();
+        assert_eq!(command_shortcut(&settings, save), None, "a moved key must not run two commands");
     }
 }

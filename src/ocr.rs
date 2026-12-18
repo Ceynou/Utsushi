@@ -16,10 +16,65 @@ pub fn hf_hub_dirs() -> Vec<PathBuf> {
     if let Some(p) = std::env::var_os("HF_HOME") {
         v.push(PathBuf::from(p).join("hub"));
     }
-    if let Some(h) = std::env::var_os("HOME") {
-        v.push(PathBuf::from(h).join(".cache/huggingface/hub"));
+    if let Some(h) = crate::paths::home() {
+        v.push(h.join(".cache/huggingface/hub"));
     }
     v
+}
+
+/// Where "Download the reading models" puts them.
+pub fn models_home() -> PathBuf {
+    crate::paths::data_dir().join("models")
+}
+
+/// Model folders of Utsushi's own: downloaded ones, and a `models` folder beside the program.
+fn own_model_dirs(sub: &str) -> Vec<PathBuf> {
+    let mut v = vec![models_home().join(sub)];
+    if let Some(d) = crate::paths::exe_dir() {
+        v.push(d.join("models").join(sub));
+    }
+    v
+}
+
+/// The files reading needs, as (Hugging Face repository, file, Utsushi's model folder).
+pub const MODEL_FILES: &[(&str, &str, &str)] = &[
+    ("Kellenok/PP-OCRv6_manga", "det/manga_det.onnx", "ppocr"),
+    ("Kellenok/PP-OCRv6_manga", "rec/manga_rec.onnx", "ppocr"),
+    ("Kellenok/PP-OCRv6_manga", "ppocrv6_dict.txt", "ppocr"),
+    ("muscgab/manga-ocr-charspot-small", "model.onnx", "charspot"),
+    ("muscgab/manga-ocr-charspot-small", "vocab.json", "charspot"),
+    ("muscgab/manga-ocr-charspot-small", "config.json", "charspot"),
+];
+
+/// Download the reading models of the folders in `which` ("ppocr", "charspot") that are
+/// missing, from Hugging Face into `models_home()` (about 65 MB), with curl. Returns how many
+/// files were fetched.
+pub fn download_models(which: &[&str], progress: &dyn Fn(String)) -> Result<usize> {
+    let todo: Vec<&(&str, &str, &str)> = MODEL_FILES.iter().filter(|f| which.contains(&f.2)).collect();
+    let mut n = 0;
+    for (k, (repo, file, sub)) in todo.iter().enumerate() {
+        let dest = models_home().join(sub).join(file);
+        if dest.exists() {
+            continue;
+        }
+        std::fs::create_dir_all(dest.parent().unwrap())?;
+        progress(format!("Downloading the reading models: {file} ({}/{})…", k + 1, todo.len()));
+        let part = dest.with_file_name(format!("{}.part", dest.file_name().unwrap().to_string_lossy()));
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+        let out = crate::paths::command("curl")
+            .args(["-L", "--fail", "--silent", "--show-error", "--retry", "2", "-o"])
+            .arg(&part)
+            .arg(&url)
+            .output()
+            .context("curl is needed to download the models")?;
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&part);
+            return Err(anyhow!("{url}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        std::fs::rename(&part, &dest)?;
+        n += 1;
+    }
+    Ok(n)
 }
 
 /// The snapshot folder of a model in the Hugging Face cache that holds `must_have`.
@@ -53,6 +108,9 @@ pub fn find_ppocr(custom: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    if let Some(p) = own_model_dirs("ppocr").into_iter().find(|p| p.join("ppocrv6_dict.txt").exists() && p.join("rec/manga_rec.onnx").exists() && p.join("det/manga_det.onnx").exists()) {
+        return Some(p);
+    }
     find_hf_model("models--Kellenok--PP-OCRv6_manga", "ppocrv6_dict.txt")
 }
 
@@ -62,6 +120,9 @@ pub fn find_charspot(custom: &str) -> Option<PathBuf> {
         if p.join("model.onnx").exists() && p.join("vocab.json").exists() {
             return Some(p);
         }
+    }
+    if let Some(p) = own_model_dirs("charspot").into_iter().find(|p| p.join("model.onnx").exists() && p.join("vocab.json").exists()) {
+        return Some(p);
     }
     find_hf_model("models--muscgab--manga-ocr-charspot-small", "model.onnx")
         .or_else(|| find_hf_model("models--muscgab--manga-ocr-charspot-nano", "model.onnx"))

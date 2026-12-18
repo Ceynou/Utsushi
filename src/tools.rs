@@ -32,8 +32,8 @@ fn part_text(an: &Annotated, lo: usize, hi: usize) -> String {
             .emph
             .iter()
             .filter_map(|e| {
-                let (s, t) = (e.0.max(lo), e.1.min(hi));
-                (s < t).then(|| (s - lo, t - lo))
+                let (s, t) = (e.a.max(lo), e.b.min(hi));
+                (s < t).then(|| Emphasis { a: s - lo, b: t - lo, style: e.style })
             })
             .collect(),
     }
@@ -269,7 +269,7 @@ fn page_dims(src: &PageSource, dpi: u32, pdf_cache: &mut std::collections::HashM
 
 /// Every page's size (in points) from Poppler's pdfinfo.
 fn pdf_page_sizes(file: &std::path::Path) -> Vec<(f32, f32)> {
-    let Ok(out) = std::process::Command::new("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(file).output() else { return vec![] };
+    let Ok(out) = crate::paths::command("pdfinfo").args(["-f", "1", "-l", "100000"]).arg(file).output() else { return vec![] };
     let s = String::from_utf8_lossy(&out.stdout);
     let mut v = vec![];
     for line in s.lines() {
@@ -636,6 +636,12 @@ mod tests {
         assert_eq!(a.chars.len(), 4);
         assert_eq!(b.ocr_text, "を読む");
         assert!(b.chars[0].pos < 0.25);
+
+        let style = EmphasisStyle::OpenDoubleCircle;
+        let l = line(&emphasis_markup("強調", style), 2);
+        let (a, b) = split_line_along(&l, 1, 10.0, 3);
+        assert_eq!(a.text, emphasis_markup("強", style));
+        assert_eq!(b.text, emphasis_markup("調", style));
     }
 
     #[test]

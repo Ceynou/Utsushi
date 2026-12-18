@@ -172,7 +172,156 @@ pub fn draw_dashed_rect(p: &egui::Painter, r: Rect, stroke: Stroke, dash: f32, g
     seg(r.left_bottom(), r.left_top());
 }
 
+/// Smallest pan that brings a focused rectangle inside the available page view. Oversized
+/// lines are centred on the axis that cannot fit; an already visible selection does not move.
+pub fn pan_to_visible(available: Rect, focused: Rect) -> Vec2 {
+    let safe = available.shrink2(Vec2::splat(28.0));
+    if safe.width() <= 0.0 || safe.height() <= 0.0 || (safe.contains(focused.left_top()) && safe.contains(focused.right_bottom())) {
+        return Vec2::ZERO;
+    }
+    let axis = |avail_min: f32, avail_max: f32, focus_min: f32, focus_max: f32| {
+        if focus_max - focus_min > avail_max - avail_min {
+            (avail_min + avail_max - focus_min - focus_max) * 0.5
+        } else if focus_min < avail_min {
+            avail_min - focus_min
+        } else if focus_max > avail_max {
+            avail_max - focus_max
+        } else {
+            0.0
+        }
+    };
+    Vec2::new(axis(safe.left(), safe.right(), focused.left(), focused.right()), axis(safe.top(), safe.bottom(), focused.top(), focused.bottom()))
+}
+
+/// Each side of the selected box in red while ink still touches it, green once it is clear.
+pub fn draw_edge_ink(painter: &egui::Painter, r: Rect, ink: [usize; 4]) {
+    let side = |k: usize| -> [Pos2; 2] {
+        match k {
+            0 => [r.left_top(), r.left_bottom()],
+            1 => [r.left_top(), r.right_top()],
+            2 => [r.right_top(), r.right_bottom()],
+            _ => [r.left_bottom(), r.right_bottom()],
+        }
+    };
+    for k in 0..4 {
+        let touching = ink[k] >= EDGE_INK_MIN;
+        let col = if touching { BAD } else { OK };
+        let [a, b] = side(k);
+        let out = match k {
+            0 => Vec2::new(-5.5, 0.0),
+            1 => Vec2::new(0.0, -5.5),
+            2 => Vec2::new(5.5, 0.0),
+            _ => Vec2::new(0.0, 5.5),
+        };
+        painter.line_segment([a + out, b + out], Stroke::new(3.0, col));
+        if touching {
+            // the label sits on the visible part of the side
+            let clip = painter.clip_rect();
+            let (a2, b2) = (Pos2::new(a.x.clamp(clip.left(), clip.right()), a.y.clamp(clip.top(), clip.bottom())), Pos2::new(b.x.clamp(clip.left(), clip.right()), b.y.clamp(clip.top(), clip.bottom())));
+            let mid = Pos2::new((a2.x + b2.x) * 0.5, (a2.y + b2.y) * 0.5) + out * 1.6;
+            let align = match k {
+                0 => Align2::RIGHT_CENTER,
+                1 => Align2::CENTER_BOTTOM,
+                2 => Align2::LEFT_CENTER,
+                _ => Align2::CENTER_TOP,
+            };
+            let g = painter.layout_no_wrap("ink".into(), FontId::proportional(10.5), Color32::WHITE);
+            let rect = align.anchor_size(mid, g.size() + Vec2::new(6.0, 2.0));
+            painter.rect_filled(rect, 3.0, BAD);
+            painter.galley(rect.min + Vec2::new(3.0, 1.0), g, Color32::WHITE);
+        }
+    }
+}
+
+/// Dark pixels on one side of a box before that side counts as touching ink (scan dust is lone pixels).
+pub const EDGE_INK_MIN: usize = 2;
+
+/// How far one arrow press moves a box edge: one pixel in fine mode, the chosen number of
+/// pixels, or (automatic) 5% of the box's thickness.
+pub fn box_step(b: &BBox, chosen: f32, fine: bool) -> f32 {
+    if fine {
+        1.0
+    } else if chosen > 0.0 {
+        chosen
+    } else {
+        (b.w().min(b.h()) * 0.05).max(1.5)
+    }
+}
+
+/// The part of a box to keep in view after a keyboard change: a strip around each side that
+/// moved (with room for the ink beyond it), or the whole box when it was moved as a whole.
+pub fn moved_edges(before: &BBox, after: &BBox) -> Option<BBox> {
+    let moved = [(before.x0 - after.x0).abs() > 0.01, (before.y0 - after.y0).abs() > 0.01, (before.x1 - after.x1).abs() > 0.01, (before.y1 - after.y1).abs() > 0.01];
+    if moved.iter().all(|m| !m) {
+        return None;
+    }
+    if moved.iter().all(|m| *m) {
+        return Some(*after);
+    }
+    let room = after.w().min(after.h()).max(8.0) * 0.6;
+    let strips = [
+        BBox::new(after.x0 - room, after.y0, after.x0 + room, after.y1),
+        BBox::new(after.x0, after.y0 - room, after.x1, after.y0 + room),
+        BBox::new(after.x1 - room, after.y0, after.x1 + room, after.y1),
+        BBox::new(after.x0, after.y1 - room, after.x1, after.y1 + room),
+    ];
+    // a side along a long box only needs the part near the middle of the view: its whole
+    // length is kept by the strip's own size, which pan_to_visible centres when too big
+    strips.iter().zip(moved).filter(|(_, m)| *m).map(|(s, _)| *s).reduce(|a, b| a.union(&b))
+}
+
 impl App {
+    /// The keyboard step for box edges, in words.
+    pub fn box_step_label(&self) -> String {
+        if self.settings.fine_steps {
+            "1 px (fine)".into()
+        } else if self.settings.box_step > 0.0 {
+            format!("{:.0} px", self.settings.box_step)
+        } else {
+            "5% of the box's thickness".into()
+        }
+    }
+
+    /// Controls for the keyboard step of box edges. True when a setting changed.
+    pub fn box_step_controls(&mut self, ui: &mut Ui) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Arrow step").small().color(MUTED));
+            let fine_key = self.key_label("fine_steps");
+            let fine_caption = if fine_key.is_empty() { "1 px".to_string() } else { format!("1 px ({fine_key})") };
+            changed |= ui.selectable_label(self.settings.fine_steps, fine_caption).on_hover_text("Fine steps: each arrow press moves a box edge by a single pixel").clicked().then(|| self.settings.fine_steps = !self.settings.fine_steps).is_some();
+            let mut px = self.settings.box_step;
+            let r = ui
+                .add_enabled(!self.settings.fine_steps, egui::DragValue::new(&mut px).range(0.0..=60.0).speed(0.25).max_decimals(0).custom_formatter(|v, _| if v <= 0.0 { "auto".into() } else { format!("{v:.0} px") }))
+                .on_hover_text("How far Shift/Ctrl+arrow moves a box edge and Alt+arrow moves a box; auto = 5% of the box's thickness");
+            if r.changed() {
+                self.settings.box_step = px.round().max(0.0);
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    /// Ink on each side of the selected box (left, top, right, bottom): the number of dark
+    /// pixels on the box's own outline. Measured again only when the box or levels change.
+    pub fn selected_edge_ink(&mut self) -> Option<[usize; 4]> {
+        if !self.settings.edge_ink {
+            return None;
+        }
+        let l = self.sel_line()?;
+        let (id, b) = (l.id, l.bbox);
+        let (lb, lw) = (self.pr.detect.levels_black, self.pr.detect.levels_white);
+        if let Some((cid, cb, cl, cw, v)) = self.edge_ink_cache {
+            if cid == id && cb == b && cl == lb && cw == lw {
+                return Some(v);
+            }
+        }
+        let img = self.images.get(&self.page()?.id)?.clone();
+        let v = crate::layout::edge_ink(&img, &b, lb, lw);
+        self.edge_ink_cache = Some((id, b, lb, lw, v));
+        Some(v)
+    }
+
     /// Lay out the page picture in `ui`, with zoom and pan. None while the picture loads.
     pub fn canvas(&mut self, ui: &mut Ui) -> Option<(Response, Xf, [f32; 2])> {
         let ctx = ui.ctx().clone();
@@ -191,43 +340,26 @@ impl App {
         let s = fit * self.zoom;
         let disp = Vec2::new(size[0] * s, size[1] * s);
         let origin = avail.center() - disp / 2.0 + self.pan;
-        // Ctrl+wheel (or a pinch) zooms around the pointer, the wheel scrolls, Shift+wheel
-        // scrolls sideways; + − 0 and F zoom from the keyboard
-        let typing = ctx.egui_wants_keyboard_input() || self.modal_open();
-        let (zd, scroll, pointer, kplus, kminus, kfit, kfocus) = ui.input_mut(|i| {
-            let k = |i: &mut egui::InputState, key| !typing && i.consume_key(egui::Modifiers::NONE, key);
+        // Ctrl+wheel (or a pinch) zooms around the pointer; the wheel scrolls. Keyboard
+        // zoom, fit and focus use the configurable command map before the view is drawn.
+        let (zd, scroll, pointer) = ui.input_mut(|i| {
             (
                 if resp.hovered() { i.zoom_delta() } else { 1.0 },
                 if resp.hovered() { i.smooth_scroll_delta } else { Vec2::ZERO },
                 i.pointer.hover_pos(),
-                k(i, Key::Plus) || k(i, Key::Equals),
-                k(i, Key::Minus),
-                k(i, Key::Num0),
-                k(i, Key::F),
             )
         });
-        let mut factor = zd;
-        if kplus {
-            factor *= 1.25;
-        }
-        if kminus {
-            factor /= 1.25;
-        }
-        if (factor - 1.0).abs() > 1e-4 {
-            let pivot = if zd != 1.0 { pointer.filter(|p| avail.contains(*p)).unwrap_or(avail.center()) } else { avail.center() };
+        if (zd - 1.0).abs() > 1e-4 {
+            let pivot = pointer.filter(|p| avail.contains(*p)).unwrap_or(avail.center());
             let q = (pivot - origin) / s;
-            let nz = (self.zoom * factor).clamp(0.3, 16.0);
+            let nz = (self.zoom * zd).clamp(0.3, 16.0);
             let ns = fit * nz;
             self.zoom = nz;
             self.pan = (pivot - q * ns) - (avail.center() - Vec2::new(size[0] * ns, size[1] * ns) / 2.0);
         } else if scroll != Vec2::ZERO {
             self.pan += scroll;
         }
-        if kfit {
-            self.zoom = 1.0;
-            self.pan = Vec2::ZERO;
-        }
-        if kfocus {
+        if self.zoom_selection {
             if let Some(b) = self.sel_line().map(|l| l.bbox) {
                 // fit the selected line's length into the view
                 let nz = ((avail.height() * 0.85 / b.h().max(1.0)).min(avail.width() * 0.85 / b.w().max(1.0)) / fit).clamp(1.0, 16.0);
@@ -235,12 +367,21 @@ impl App {
                 self.zoom = nz;
                 self.pan = Vec2::new((size[0] / 2.0 - b.cx()) * ns, (size[1] / 2.0 - b.cy()) * ns);
             }
+            self.zoom_selection = false;
         }
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
             self.pan += resp.drag_delta();
         }
         let s = fit * self.zoom;
         let disp = Vec2::new(size[0] * s, size[1] * s);
+        let origin = avail.center() - disp / 2.0 + self.pan;
+        if self.reveal_selection {
+            if let Some(b) = self.reveal_area.take().or_else(|| self.sel_line().map(|l| l.bbox)) {
+                let focused = Rect::from_min_max(origin + Vec2::new(b.x0 * s, b.y0 * s), origin + Vec2::new(b.x1 * s, b.y1 * s));
+                self.pan += pan_to_visible(avail, focused);
+            }
+            self.reveal_selection = false;
+        }
         let origin = avail.center() - disp / 2.0 + self.pan;
         let painter = ui.painter_at(avail);
         painter.rect_filled(Rect::from_min_size(origin + Vec2::new(4.0, 5.0), disp), 2.0, Color32::from_black_alpha(90));
@@ -302,6 +443,7 @@ impl App {
             None => 0,
         };
         self.sel = Some(ids[n]);
+        self.reveal_selection = true;
     }
 
     /// Mark the selected line checked and move on; finish the page when it's the last one.
@@ -322,7 +464,10 @@ impl App {
             .map(|l| l.id)
             .or_else(|| page.lines.iter().find(|l| l.kind.in_book() && !l.verified).map(|l| l.id));
         match next {
-            Some(n) => self.sel = Some(n),
+            Some(n) => {
+                self.sel = Some(n);
+                self.reveal_selection = true;
+            }
             None => {
                 self.pr.pages[self.cur].status = PageStatus::Checked;
                 let after = (self.cur + 1..self.pr.pages.len()).find(|&i| self.pr.pages[i].role.has_text() && self.pr.pages[i].status == PageStatus::Read);
@@ -331,6 +476,7 @@ impl App {
                         self.notify(format!("Page {} checked ✓ — on to page {}", self.cur + 1, i + 1));
                         self.go_page(i);
                         self.sel = self.pr.pages[i].lines.iter().find(|l| l.kind.in_book() && !l.verified).map(|l| l.id);
+                        self.reveal_selection = true;
                     }
                     None => self.notify(format!("Page {} checked ✓", self.cur + 1)),
                 }
@@ -360,6 +506,7 @@ impl App {
             p.lines.retain(|l| l.id != id);
         }
         self.sel = k.and_then(|k| ids.get(k + 1).or(if k > 0 { ids.get(k - 1) } else { None }).copied()).filter(|&i| i != id);
+        self.reveal_selection = true;
         self.changed();
     }
 
@@ -368,10 +515,11 @@ impl App {
         if ui.ctx().egui_wants_keyboard_input() || self.ruby.is_some() {
             return;
         }
+        let confirm = crate::keys::commands().iter().find(|c| c.id == "confirm_next").and_then(|c| crate::keys::command_shortcut(&self.settings, c));
         let (fwd, back, enter, esc) = ui.input_mut(|i| {
             let f = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) | i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
             let b = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) | i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
-            (f, b, i.consume_key(egui::Modifiers::NONE, Key::Enter), i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            (f, b, confirm.is_some_and(|s| s.consume(i)), i.consume_key(egui::Modifiers::NONE, Key::Escape))
         });
         if esc {
             self.split_tool = false;
@@ -409,40 +557,15 @@ impl App {
         if ui.ctx().egui_wants_keyboard_input() {
             return;
         }
-        let (s_key, g_key) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::S), i.consume_key(egui::Modifiers::NONE, Key::G)));
-        if s_key {
-            self.split_tool = !self.split_tool;
-            self.split_k = None;
-            if self.split_tool && self.mode != Mode::Page {
-                self.mode = Mode::Page;
-            }
-        }
-        if g_key {
-            self.split_selected_at_gaps();
-        }
         let vertical = self.page().map(|p| self.pr.page_vertical(p)).unwrap_or(self.pr.info.vertical);
         let check = self.mode == Mode::Check;
-        let (next, prev, enter, del, f2, p_key, kind) = ui.input_mut(|i| {
+        let (next, prev, esc) = ui.input_mut(|i| {
             let left = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
             let right = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
             let down = i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
             let up = i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
             let (n, p) = if check && vertical { (left || down, right || up) } else { (down || right, up || left) };
-            let mut kind = None;
-            for (k, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9].iter().enumerate() {
-                if i.consume_key(egui::Modifiers::NONE, *key) {
-                    kind = Some(LineKind::ALL[k]);
-                }
-            }
-            (
-                n,
-                p,
-                i.consume_key(egui::Modifiers::NONE, Key::Enter),
-                i.consume_key(egui::Modifiers::NONE, Key::Delete),
-                i.consume_key(egui::Modifiers::NONE, Key::F2),
-                i.consume_key(egui::Modifiers::NONE, Key::P),
-                kind,
-            )
+            (n, p, (!self.multi.is_empty() || self.order_tool.is_some() || self.crop_tool) && i.consume_key(egui::Modifiers::NONE, Key::Escape))
         });
         if next {
             self.step(1);
@@ -450,131 +573,22 @@ impl App {
         if prev {
             self.step(-1);
         }
-        if enter {
-            self.confirm_and_next();
-        }
-        if del {
-            self.delete_selection();
-        }
-        if f2 {
-            self.focus_editor = true;
-        }
-        if let Some(k) = kind {
-            self.set_kind_selection(k);
-        }
-        use egui::Modifiers as M;
-        let (j, axis_j, comma, period, esc, sel_all, o_key) = ui.input_mut(|i| {
-            (
-                i.consume_key(M::NONE, Key::J),
-                i.consume_key(M::SHIFT, Key::J),
-                i.consume_key(M::NONE, Key::Comma),
-                i.consume_key(M::NONE, Key::Period),
-                (!self.multi.is_empty() || self.order_tool.is_some() || self.crop_tool) && i.consume_key(M::NONE, Key::Escape),
-                self.mode == Mode::Page && i.consume_key(M::COMMAND, Key::A),
-                i.consume_key(M::NONE, Key::O),
-            )
-        });
-        if j {
-            self.join_selection();
-        }
-        if axis_j {
-            self.join_reading_axis();
-        }
-        if comma {
-            self.move_in_order(-1);
-        }
-        if period {
-            self.move_in_order(1);
-        }
         if esc {
             self.multi.clear();
             self.order_tool = None;
             self.crop_tool = false;
-        }
-        if sel_all {
-            self.select_all_boxes();
-        }
-        if o_key {
-            self.order_tool = if self.order_tool.is_some() { None } else { Some(0) };
-            if self.order_tool.is_some() {
-                self.mode = Mode::Page;
-                self.split_tool = false;
-            }
-        }
-        if p_key {
-            if let Some(l) = self.sel_line_mut() {
-                l.new_paragraph = match l.new_paragraph {
-                    None => Some(true),
-                    Some(true) => Some(false),
-                    Some(false) => None,
-                };
-            }
-            self.changed();
         }
     }
 
     /// Change the selected box from the keyboard:
     /// - Shift+arrow pushes that side out (expand edge)
     /// - Ctrl+arrow or Ctrl+Shift+arrow pulls that side in (shrink edge)
-    /// - Alt+arrow moves the whole box (Alt+Shift+arrow for 1 px fine nudge)
-    /// - T tightens, E / ] expands all sides, [ shrinks all sides, U matches uniform thickness.
+    /// - Alt+arrow moves the whole box (Alt+Shift+arrow for 1 px fine nudge).
+    /// Command actions such as tightening and thickness matching use the configurable map.
     fn box_keys(&mut self, ui: &Ui) {
         use egui::Modifiers as M;
         let typing = ui.ctx().egui_wants_keyboard_input();
-        if !typing {
-            let (t_sel, t_all, e_sel, e_all, s_sel, u_sel, u_all, r_infer) = ui.input_mut(|i| {
-                (
-                    i.consume_key(M::NONE, Key::T),
-                    i.consume_key(M::SHIFT, Key::T),
-                    i.consume_key(M::NONE, Key::E) || i.consume_key(M::NONE, Key::CloseBracket),
-                    i.consume_key(M::SHIFT, Key::E),
-                    i.consume_key(M::NONE, Key::OpenBracket),
-                    i.consume_key(M::NONE, Key::U),
-                    i.consume_key(M::SHIFT, Key::U),
-                    i.consume_key(M::NONE, Key::R),
-                )
-            });
-            if r_infer {
-                self.infer_ruby_page(ui.ctx());
-                return;
-            }
-            if t_all {
-                self.tighten_page_boxes(ui.ctx());
-                return;
-            }
-            if t_sel {
-                if self.sel.is_some() {
-                    self.tighten_selected_box(ui.ctx());
-                } else {
-                    self.tighten_page_boxes(ui.ctx());
-                }
-                return;
-            }
-            if e_all {
-                self.expand_page_boxes(8.0);
-                return;
-            }
-            if e_sel {
-                self.expand_selected_box(8.0);
-                return;
-            }
-            if s_sel {
-                self.expand_selected_box(-8.0);
-                return;
-            }
-            if u_all {
-                self.uniform_thickness_page();
-                return;
-            }
-            if u_sel {
-                if self.sel.is_some() {
-                    self.uniform_thickness_selected();
-                } else {
-                    self.uniform_thickness_page();
-                }
-                return;
-            }
-        }
+        // Command actions run globally; only directional box editing stays here.
         let Some(b) = self.sel_line().map(|l| l.bbox) else { return };
         let keys = [Key::ArrowLeft, Key::ArrowUp, Key::ArrowRight, Key::ArrowDown];
         let mut grow = [false; 4];
@@ -594,7 +608,7 @@ impl App {
         if !(grow.iter().any(|x| *x) || shrink.iter().any(|x| *x) || mv.iter().any(|x| *x) || mv_fine.iter().any(|x| *x)) {
             return;
         }
-        let step = (b.w().min(b.h()) * 0.05).max(1.5);
+        let step = box_step(&b, self.settings.box_step, self.settings.fine_steps);
         let (mut x0, mut y0, mut x1, mut y1) = (b.x0, b.y0, b.x1, b.y1);
         if grow[0] {
             x0 -= step;
@@ -633,12 +647,16 @@ impl App {
             self.snapshot();
         }
         let id = self.sel.unwrap();
+        let after = BBox::new(x0, y0, x1, y1).clamp(size.0, size.1);
         if let Some(l) = self.sel_line_mut() {
-            l.bbox = BBox::new(x0, y0, x1, y1).clamp(size.0, size.1);
+            l.bbox = after;
             crate::layout::refresh_char_positions(l);
         }
         self.crops.retain(|k, _| k.0 != id);
         self.pending_reread = Some((id, std::time::Instant::now()));
+        self.reveal_selection = true;
+        // keep the side being moved in view, not just some part of a long box
+        self.reveal_area = if self.settings.follow_edge { moved_edges(&b, &after) } else { None };
         self.changed();
     }
 
@@ -705,8 +723,8 @@ impl App {
                                     .strong(),
                             );
                             if ui
-                                .small_button(RichText::new(format!("⤢ Nearby ink… ({})", rep.expandable_count)).color(WARN).strong())
-                                .on_hover_text("Preview expand-only boxes around nearby characters or ink; nothing changes until you press Apply")
+                                .small_button(RichText::new(format!("⤢ Expand clipped ({})", rep.expandable_count)).color(WARN).strong())
+                                .on_hover_text("Grow the clipped boxes just enough to hold the characters that stick out (dashed outlines); Undo puts them back")
                                 .clicked()
                             {
                                 do_preview_clipped = true;
@@ -735,10 +753,10 @@ impl App {
                         if self.mode != Mode::Page && ui.small_button("View on page").clicked() {
                             switch_to_page = true;
                         }
-                        ui.label(RichText::new("Boxes only · no OCR").small().color(MUTED));
+                        ui.label(RichText::new("New furigana boxes from ink outside the boxes").small().color(MUTED));
                         if ui
-                            .small_button(RichText::new("✓ Apply boxing").strong().color(OK))
-                            .on_hover_text("Apply only the expand-only boxes shown in this preview; text is not read again")
+                            .small_button(RichText::new("✓ Add furigana boxes").strong().color(OK))
+                            .on_hover_text("Add the yellow boxes as furigana, read them and link each reading to the kanji beside it")
                             .clicked()
                         {
                             do_apply_ink = true;
@@ -756,7 +774,7 @@ impl App {
             self.mode = Mode::Page;
         }
         if do_preview_clipped {
-            self.preview_clipped_in_report();
+            self.expand_clipped_in_report();
         }
         if do_apply_ink {
             self.apply_nearby_ink_preview();
@@ -789,18 +807,26 @@ impl App {
         let expand_stroke = Stroke::new(1.5, WARN);
 
         if rep.nearby_ink {
-            for o in &rep.outcomes {
-                let before = xf.r(&o.before);
-                let after = xf.r(&o.after);
+            let gold = Color32::from_rgb(255, 205, 65);
+            for r in &rep.ink_ruby {
+                let rr = xf.r(&r.bbox);
+                let parent = xf.r(&r.parent_bbox);
                 if rep.preview_only {
-                    painter.rect_filled(after, 1.0, Color32::from_rgba_unmultiplied(255, 190, 65, 30));
+                    painter.rect_filled(rr, 1.0, Color32::from_rgba_unmultiplied(255, 200, 60, 70));
+                    draw_dashed_rect(painter, rr, Stroke::new(1.8, gold), 5.0, 3.0);
+                } else {
+                    painter.rect_stroke(rr, 1.0, after_stroke, StrokeKind::Outside);
                 }
-                draw_dashed_rect(painter, before, before_stroke, 5.0, 4.0);
-                draw_dashed_rect(painter, after, if rep.preview_only { expand_stroke } else { after_stroke }, 7.0, 4.0);
-                let label = if rep.preview_only { "nearby ink — preview" } else { "nearby ink — applied" };
-                let at = after.left_top() + Vec2::new(4.0, -3.0);
-                painter.text(at, Align2::LEFT_BOTTOM, label, FontId::proportional(10.5), if rep.preview_only { WARN } else { OK });
+                // a short tie to the line the furigana belongs to
+                let (from, to) = if r.vertical {
+                    (Pos2::new(rr.left(), rr.center().y), Pos2::new(parent.right(), rr.center().y))
+                } else {
+                    (Pos2::new(rr.center().x, rr.bottom()), Pos2::new(rr.center().x, parent.top()))
+                };
+                painter.line_segment([from, to], Stroke::new(1.2, gold));
+                painter.circle_filled(to, 2.2, gold);
             }
+            let _ = (before_stroke, expand_stroke);
             return;
         }
 
@@ -922,6 +948,8 @@ impl App {
             ui.spacing_mut().button_padding.x = 4.0;
             me.zoom_bar(ui);
             ui.separator();
+            me.workflow_menu(ui);
+            ui.separator();
             if let Some(role) = me.page().map(|p| p.role) {
                 let mut r = role;
                 egui::ComboBox::from_id_salt("role").width(72.0).selected_text(r.label()).show_ui(ui, |ui| {
@@ -976,6 +1004,48 @@ impl App {
                     }
                 });
             });
+            if let Some(angle) = me.page().map(|p| p.angle) {
+                let label = if angle.abs() >= crate::skew::MIN_ANGLE { format!("Angle {angle:+.2}°") } else { "Angle".to_string() };
+                let r = ui.menu_button(label, |ui| {
+                    ui.set_min_width(260.0);
+                    ui.label(RichText::new("Page angle").strong());
+                    ui.label(RichText::new("Turn a tilted scan so its text runs straight. Boxes and reading follow the turned page; the book's pictures are turned too.").small().color(MUTED));
+                    let mut a = angle;
+                    ui.horizontal(|ui| {
+                        if ui.small_button("−0.1°").clicked() {
+                            a -= 0.1;
+                        }
+                        ui.add(egui::DragValue::new(&mut a).range(-45.0..=45.0).speed(0.02).fixed_decimals(2).suffix("°"));
+                        if ui.small_button("+0.1°").clicked() {
+                            a += 0.1;
+                        }
+                    });
+                    if (a - angle).abs() >= crate::skew::MIN_ANGLE {
+                        let cur = me.cur;
+                        me.set_page_angle(cur, a, true);
+                    }
+                    ui.checkbox(&mut me.show_guides, "Straight guide lines").on_hover_text("Draw straight lines over the page to judge whether its text runs straight");
+                    ui.separator();
+                    if ui.button("Find the angle from the text").on_hover_text("Measure how tilted this page's columns (or rows) are and turn it straight").clicked() {
+                        me.find_page_angle(&ctx_bar);
+                    }
+                    if ui.button("Use this angle on every page").on_hover_text("Text is set the same way throughout a book: give every page this angle").clicked() {
+                        me.angle_to_all_pages();
+                        ui.close();
+                    }
+                    if ui.button("Reset to 0°").clicked() {
+                        let cur = me.cur;
+                        me.set_page_angle(cur, 0.0, true);
+                    }
+                    ui.separator();
+                    let mut auto = me.pr.detect.auto_straighten;
+                    if ui.checkbox(&mut auto, "Straighten pages when reading them").on_hover_text("Each page read for the first time has its angle measured and is turned straight first (pages whose angle you set stay as they are)").changed() {
+                        me.pr.detect.auto_straighten = auto;
+                        me.changed();
+                    }
+                });
+                r.response.on_hover_text("Turn this page so its text runs straight");
+            }
             let btn_t = ui
                 .small_button("Tighten")
                 .on_hover_text("Tighten the selected box (or all boxes if none is selected) around ink & character boxes without expanding (T)");
@@ -1002,8 +1072,16 @@ impl App {
                 me.tighten_page_boxes(&ctx_bar);
             }
             if ui
+                .small_button("✕ Furigana")
+                .on_hover_text("Remove every furigana box on this page (readings already in the text stay), e.g. so Nearby ink finds them all again. Ctrl+Z brings them back")
+                .clicked()
+            {
+                let n = me.remove_ruby_boxes();
+                me.notify(format!("Removed {n} furigana box(es) from this page."));
+            }
+            if ui
                 .small_button("Nearby ink…")
-                .on_hover_text("Button-only: preview boxes expanded to nearby characters or ink, then Apply or Cancel; no OCR and no automatic text changes")
+                .on_hover_text("Find furigana: groups of ink outside every box, beside a text line (the selected one, or all), become proposed ruby boxes. Apply adds them, reads them and links them to their kanji")
                 .clicked()
             {
                 me.preview_nearby_ink(&ctx_bar, me.sel.is_some());
@@ -1128,11 +1206,31 @@ impl App {
             }
         });
         self.update_hover_preview(&ctx_bar, hovered_action);
+        self.workflow_bar(ui);
         self.bulk_report_bar(ui);
         let Some((resp, xf, size)) = self.canvas(ui) else { return };
         let painter = ui.painter_at(resp.rect);
         let lines: Vec<Line> = self.page().map(|p| p.lines.clone()).unwrap_or_default();
         let sel_rect = self.sel_line().map(|l| xf.r(&l.bbox));
+        if self.show_guides {
+            // straight lines about one character apart, to judge whether the text runs straight
+            let em = crate::inkruby::char_size(&lines).max(size[0].min(size[1]) / 60.0).max(8.0);
+            let guide = Stroke::new(1.0, Color32::from_rgba_unmultiplied(0, 200, 255, 110));
+            let vertical = self.page().map(|p| self.pr.page_vertical(p)).unwrap_or(true);
+            let step = em * 2.0;
+            let mut t = step * 0.5;
+            if vertical {
+                while t < size[0] {
+                    painter.line_segment([xf.p(t, 0.0), xf.p(t, size[1])], guide);
+                    t += step;
+                }
+            } else {
+                while t < size[1] {
+                    painter.line_segment([xf.p(0.0, t), xf.p(size[0], t)], guide);
+                    t += step;
+                }
+            }
+        }
         let mut order = 0;
         for l in &lines {
             let r = xf.r(&l.bbox);
@@ -1234,6 +1332,10 @@ impl App {
         }
         if let Some(r) = sel_rect {
             painter.rect_stroke(r.expand(2.0), 2.0, Stroke::new(2.5, Color32::WHITE), StrokeKind::Outside);
+            // each side red while ink still touches it, green once clear
+            if let Some(ink) = self.selected_edge_ink() {
+                draw_edge_ink(&painter, r, ink);
+            }
             if !self.split_tool && self.multi.len() <= 1 {
                 draw_handles(&painter, r);
             }
@@ -1918,11 +2020,11 @@ pub fn draw_text_part(p: &egui::Painter, l: &Line, geo: &LineGeo, range: (f32, f
             (false, false) => hchar_visual(p, at, an.chars[k], size, col, font),
         }
     }
-    for &(a, b) in &an.emph {
-        for k in (a..b.min(n)).filter(|&k| inside(k)) {
+    for e in an.emph.iter().filter(|e| !e.style.is_class()) {
+        for k in (e.a..e.b.min(n)).filter(|&k| inside(k)) {
             let along = map(geo.centers[k]);
-            let at = if vertical { Pos2::new(axis + size * 0.62, along) } else { Pos2::new(along, axis - size * 0.62) };
-            p.circle_filled(at, size * 0.08, ACCENT);
+            let at = if vertical { Pos2::new(axis + size * 0.64, along) } else { Pos2::new(along, axis - size * 0.64) };
+            p.text(at, Align2::CENTER_CENTER, e.style.mark_char(vertical), FontId::new(size * 0.42, font.family.clone()), ACCENT);
         }
     }
     for (a, b, reading) in &an.ruby {
@@ -1960,6 +2062,41 @@ pub fn draw_text_part(p: &egui::Painter, l: &Line, geo: &LineGeo, range: (f32, f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_steps_and_the_followed_edge() {
+        let b = BBox::new(100.0, 100.0, 140.0, 1500.0);
+        assert_eq!(box_step(&b, 0.0, true), 1.0);
+        assert_eq!(box_step(&b, 3.0, false), 3.0);
+        assert_eq!(box_step(&b, 0.0, false), 2.0);
+        // growing the far end of a long column keeps that end in view, not the whole column
+        let grown = BBox::new(100.0, 100.0, 140.0, 1504.0);
+        let area = moved_edges(&b, &grown).unwrap();
+        assert!(area.y0 > 1400.0 && area.y1 >= 1504.0, "{area:?}");
+        assert!(area.x0 <= 100.0 && area.x1 >= 140.0);
+        // a moved side across the column keeps that side, along its length
+        let wider = BBox::new(100.0, 100.0, 142.0, 1500.0);
+        let area = moved_edges(&b, &wider).unwrap();
+        assert!(area.x0 > 100.0 && area.x1 > 142.0, "{area:?}");
+        // a box moved as a whole is kept whole; nothing moved, nothing to follow
+        let moved = BBox::new(102.0, 102.0, 142.0, 1502.0);
+        assert_eq!(moved_edges(&b, &moved), Some(moved));
+        assert_eq!(moved_edges(&b, &b), None);
+    }
+
+    #[test]
+    fn focused_box_pans_only_when_needed() {
+        let area = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(800.0, 600.0));
+        let visible = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(200.0, 250.0));
+        assert_eq!(pan_to_visible(area, visible), Vec2::ZERO);
+        let off_right = visible.translate(Vec2::new(1000.0, 0.0));
+        let pan = pan_to_visible(area, off_right);
+        assert!(pan.x < 0.0 && pan.y == 0.0);
+        assert!(area.shrink(28.0).contains(off_right.translate(pan).center()));
+        let oversized = Rect::from_min_max(Pos2::new(100.0, -300.0), Pos2::new(180.0, 1000.0));
+        let pan = pan_to_visible(area, oversized);
+        assert!((oversized.translate(pan).center().y - area.center().y).abs() < 0.01);
+    }
 
     #[test]
     fn enlarged_edge_and_corner_hitboxes_work_on_narrow_boxes() {

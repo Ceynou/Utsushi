@@ -7,6 +7,10 @@ use crate::views::{conf_color, LineLayout};
 use crate::vtext::book_font;
 use eframe::egui::{self, Color32, FontId, Key, Pos2, RichText, Sense, Ui, Vec2};
 
+fn key_caption(base: &str, key: String) -> String {
+    if key.is_empty() { base.to_string() } else { format!("{base} ({key})") }
+}
+
 impl App {
     pub fn line_editor(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
@@ -20,6 +24,20 @@ impl App {
         };
         let ids = self.nav_ids();
         let k = ids.iter().position(|&i| i == line.id).map(|k| k + 1).unwrap_or(0);
+        let confirm_key = self.key_label("confirm_next");
+        let ruby_key = self.key_label("add_ruby");
+        let emphasis_key = self.key_label("emphasis");
+        let paragraph_key = self.key_label("toggle_paragraph");
+        let tighten_key = self.key_label("tighten_selected");
+        let expand_key = self.key_label("expand_selected");
+        let shrink_key = self.key_label("shrink_selected");
+        let uniform_key = self.key_label("uniform_selected");
+        let join_key = self.key_label("join_axis");
+        let cut_cursor_key = self.key_label("split_cursor");
+        let cut_gaps_key = self.key_label("cut_gaps");
+        let cut_tool_key = self.key_label("cut_tool");
+        let delete_key = self.key_label("delete_selection");
+        let confirm_shortcut = crate::keys::commands().iter().find(|c| c.id == "confirm_next").and_then(|c| crate::keys::command_shortcut(&self.settings, c));
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("Line {k} of {}", ids.len())).strong().size(14.0));
             if !line.verified && line.min_conf() < 1.0 {
@@ -29,7 +47,8 @@ impl App {
                 let mut kind = line.kind;
                 egui::ComboBox::from_id_salt("kind").width(115.0).selected_text(kind.label()).show_ui(ui, |ui| {
                     for (i, kk) in LineKind::ALL.iter().enumerate() {
-                        ui.selectable_value(&mut kind, *kk, format!("{}  {}", i + 1, kk.label()));
+                        let key = self.key_label(&format!("line_kind_{i}"));
+                        ui.selectable_value(&mut kind, *kk, key_caption(kk.label(), key));
                     }
                 });
                 if kind != line.kind {
@@ -49,34 +68,47 @@ impl App {
             .show(ui);
         let resp = out.response.response.clone();
         crate::textmenu::text_menu(ui, &resp, id, &mut text);
+        if self.reveal_selection && !self.focus_editor {
+            resp.scroll_to_me(None);
+        }
         if self.focus_editor {
             resp.request_focus();
+            resp.scroll_to_me(Some(egui::Align::Center));
             self.focus_editor = false;
+            if self.select_all_text {
+                self.select_all_text = false;
+                let n = text.chars().count();
+                let mut st = out.state.clone();
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                st.store(ui.ctx(), id);
+            }
         }
         if let Some(cr) = out.cursor_range {
             let (a, b) = (cr.primary.index.min(cr.secondary.index), cr.primary.index.max(cr.secondary.index));
             self.edit_sel = Some((line.id, a.into(), b.into()));
         }
         if text != line.text {
+            // one undo step for each stretch of typing in a line, so Ctrl+Z outside the text
+            // box takes back the typing, not the box changes made before it
+            if self.typing_undo_for != Some(line.id) {
+                self.snapshot();
+                self.typing_undo_for = Some(line.id);
+            }
             if let Some(l) = self.sel_line_mut() {
                 l.text = text.replace('\n', "");
             }
             self.changed();
         }
         let focused = resp.has_focus();
-        let (enter, ctrl_r, ctrl_e, esc, ctrl_k) = ui.input_mut(|i| {
+        if resp.lost_focus() || (!focused && self.typing_undo_for.is_some_and(|i| i != line.id)) {
+            self.typing_undo_for = None;
+        }
+        let (enter, esc) = ui.input_mut(|i| {
             (
-                focused && i.consume_key(egui::Modifiers::NONE, Key::Enter),
-                !(self.mode == Mode::Check && self.check_ruby) && i.consume_key(egui::Modifiers::COMMAND, Key::R),
-                i.consume_key(egui::Modifiers::COMMAND, Key::E),
+                focused && confirm_shortcut.is_some_and(|s| s.consume(i)),
                 focused && i.consume_key(egui::Modifiers::NONE, Key::Escape),
-                i.consume_key(egui::Modifiers::COMMAND, Key::K),
             )
         });
-        if ctrl_k {
-            self.split_at_text_cursor();
-            return;
-        }
         if esc {
             resp.surrender_focus();
         }
@@ -84,17 +116,17 @@ impl App {
             self.confirm_and_next();
             self.focus_editor = true;
         }
-        if ctrl_r {
-            self.open_ruby();
-        }
-        if ctrl_e {
-            self.wrap_emphasis();
-        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
             ui.spacing_mut().button_padding = Vec2::new(6.0, 2.5);
             let checked = line.verified;
-            let label = if checked { "✓ Checked" } else { "✓ Correct (Enter)" };
+            let label = if checked {
+                "✓ Checked".to_string()
+            } else if confirm_key.is_empty() {
+                "✓ Correct".to_string()
+            } else {
+                format!("✓ Correct ({confirm_key})")
+            };
             if ui.add(egui::Button::new(RichText::new(label).strong()).fill(if checked { OK.gamma_multiply(0.5) } else { ACCENT.gamma_multiply(0.7) })).clicked() {
                 if checked {
                     if let Some(l) = self.sel_line_mut() {
@@ -105,57 +137,182 @@ impl App {
                     self.confirm_and_next();
                 }
             }
-            if ui.button("ルビ Ruby (Ctrl+R)").on_hover_text("Select the kanji in the text above, then type their reading").clicked() {
+            let ruby_label = if ruby_key.is_empty() { "ルビ Ruby".to_string() } else { format!("ルビ Ruby ({ruby_key})") };
+            if ui.button(ruby_label).on_hover_text("Select the kanji in the text above, then type their reading").clicked() {
                 self.open_ruby();
             }
-            if ui.button("傍点 (Ctrl+E)").on_hover_text("Emphasis dots on the selected characters").clicked() {
-                self.wrap_emphasis();
-            }
+            ui.menu_button("圏点 Emphasis ▾", |ui| {
+                ui.label(RichText::new("Apply one mark to each selected character").small().color(MUTED));
+                let mut choice = None;
+                let auto_tip = if emphasis_key.is_empty() {
+                    "Sesame in vertical writing, dots in horizontal writing".to_string()
+                } else {
+                    format!("Sesame in vertical writing, dots in horizontal writing ({emphasis_key})")
+                };
+                if ui.button(EmphasisStyle::Auto.label()).on_hover_text(auto_tip).clicked() {
+                    choice = Some(Some(EmphasisStyle::Auto));
+                    ui.close();
+                }
+                ui.separator();
+                for style in EmphasisStyle::STANDARD {
+                    if ui.button(style.label()).clicked() {
+                        choice = Some(Some(style));
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.label(RichText::new("Custom single character").small().color(MUTED));
+                ui.horizontal(|ui| {
+                    if ui.add(egui::TextEdit::singleline(&mut self.settings.emphasis_custom).desired_width(42.0)).changed() {
+                        self.settings.save();
+                    }
+                    if ui.button("Apply custom").clicked() {
+                        let c = self.settings.emphasis_custom.chars().find(|c| !c.is_control() && !matches!(c, '｜' | '《' | '》'));
+                        if let Some(c) = c {
+                            choice = Some(Some(EmphasisStyle::Custom(c)));
+                            ui.close();
+                        } else {
+                            self.warn("Type one visible character to use as the emphasis mark.");
+                        }
+                    }
+                });
+                ui.separator();
+                if ui.button("Remove emphasis from selection").clicked() {
+                    choice = Some(None);
+                    ui.close();
+                }
+                if let Some(choice) = choice {
+                    self.wrap_emphasis(choice);
+                }
+            });
+            self.style_menu(ui, &line);
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.5, 3.0);
             ui.spacing_mut().button_padding = Vec2::new(4.5, 1.5);
             ui.label(RichText::new("Box:").small().color(MUTED));
-            if ui.small_button("Tighten (T)").on_hover_text("Shrink this box tightly around its ink and CharSpot character boxes (never expands)").clicked() {
+            if ui.small_button(key_caption("Tighten", tighten_key)).on_hover_text("Shrink this box tightly around its ink and CharSpot character boxes (never expands)").clicked() {
                 self.tighten_selected_box(&ctx);
             }
-            if ui.small_button("Nearby ink…").on_hover_text("Preview this box expanded to nearby characters or ink, then Apply or Cancel; no OCR or text changes").clicked() {
+            if ui.small_button("Nearby ink…").on_hover_text("Find furigana beside this line: ink outside every box becomes proposed ruby boxes. Apply adds them, reads them and links them").clicked() {
                 self.preview_nearby_ink(&ctx, true);
                 return;
             }
-            if ui.small_button("Expand (E)").on_hover_text("Expand this box on all 4 sides").clicked() {
+            if ui.small_button(key_caption("Expand", expand_key)).on_hover_text("Expand this box on all 4 sides").clicked() {
                 self.expand_selected_box(8.0);
             }
-            if ui.small_button("Shrink ([)").on_hover_text("Shrink this box on all 4 sides").clicked() {
+            if ui.small_button(key_caption("Shrink", shrink_key)).on_hover_text("Shrink this box on all 4 sides").clicked() {
                 self.expand_selected_box(-8.0);
             }
-            if ui.small_button("Same width (U)").on_hover_text("Set this box's thickness to match the page's body lines").clicked() {
+            if ui.small_button(key_caption("Same width", uniform_key)).on_hover_text("Set this box's thickness to match the page's body lines").clicked() {
                 self.uniform_thickness_selected();
             }
             if ui.small_button("Read again").on_hover_text("Read this box again and link its furigana. The Read pages menu can optionally replace ALL automatic and manual ruby.").clicked() {
                 self.reread_lines(&[line.id]);
             }
-            let join_label = if line.vertical { "Join below (Shift+J)" } else { "Join along row (Shift+J)" };
+            let join_label = key_caption(if line.vertical { "Join below" } else { "Join along row" }, join_key);
             if ui.small_button(join_label).on_hover_text("Join every matching box after this one along the reading axis; furigana and other columns stay separate").clicked() {
                 self.join_reading_axis();
                 return;
             }
-            if ui.small_button("✂ Cut at cursor").on_hover_text("Split this box in two where the text cursor is (Ctrl+K): the text and ruby go with their half").clicked() {
+            if ui.small_button(key_caption("✂ Cut at cursor", cut_cursor_key)).on_hover_text("Split this box in two where the text cursor is: the text and ruby go with their half").clicked() {
                 self.split_at_text_cursor();
             }
-            if ui.small_button("✂ Cut at gaps").on_hover_text("Split this box wherever its characters leave a wide gap (G)").clicked() {
+            if ui.small_button(key_caption("✂ Cut at gaps", cut_gaps_key)).on_hover_text("Split this box wherever its characters leave a wide gap").clicked() {
                 self.split_selected_at_gaps();
             }
             let on = self.split_tool;
-            if ui.selectable_label(on, "✂ Cutting tool").on_hover_text("Click on the page where to cut this box; Shift+click cuts it lengthwise (S)").clicked() {
+            if ui.selectable_label(on, key_caption("✂ Cutting tool", cut_tool_key)).on_hover_text("Click on the page where to cut this box; Shift+click cuts it lengthwise").clicked() {
                 self.split_tool = !on;
                 self.split_k = None;
                 if self.split_tool {
                     self.mode = Mode::Page;
                 }
             }
-            if ui.small_button("Remove (Del)").on_hover_text("Delete this line box (Delete)").clicked() {
+            if ui.small_button(key_caption("Remove", delete_key)).on_hover_text("Delete this line box").clicked() {
                 self.delete_sel();
+            }
+            if line.kind.in_book() {
+                let mut pic = line.shows_picture();
+                let mut file = line.picture_file.clone();
+                if ui.checkbox(&mut pic, "Picture").on_hover_text("In the book, show this box's picture from the scan instead of its text (ornaments such as ✽, logos, characters no font has). The text stays as its description.").changed() {
+                    self.snapshot();
+                    if let Some(l) = self.sel_line_mut() {
+                        l.as_picture = pic;
+                        if !pic {
+                            l.picture_file = None;
+                        }
+                    }
+                    if !pic {
+                        file = None;
+                    }
+                    self.changed();
+                }
+                if ui.small_button(if file.is_some() { "Other image…" } else { "Image…" }).on_hover_text("Choose a picture file (PNG, JPEG, GIF, WebP, SVG…) to show in the book instead of this box. It is sized to the box's ink, so it sits in the text like a character.").clicked() {
+                    if let Some(p) = pick_box_picture() {
+                        self.snapshot();
+                        if let Some(l) = self.sel_line_mut() {
+                            l.picture_file = Some(p.clone());
+                            l.as_picture = true;
+                        }
+                        self.changed();
+                        file = Some(p);
+                        pic = true;
+                    }
+                }
+                if let Some(f) = &file {
+                    let short = std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.clone());
+                    let ok = std::path::Path::new(f).exists();
+                    ui.label(RichText::new(if ok { short } else { format!("{short} (missing)") }).small().color(if ok { Color32::GRAY } else { Color32::from_rgb(230, 120, 90) })).on_hover_text(f.as_str());
+                    if ui.small_button("×").on_hover_text("Stop using this image: the scan's own picture of the box is used").clicked() {
+                        self.snapshot();
+                        if let Some(l) = self.sel_line_mut() {
+                            l.picture_file = None;
+                        }
+                        self.changed();
+                        file = None;
+                    }
+                }
+                let mut size = line.picture_size;
+                if pic {
+                    let label = |s: PictureSize| match s {
+                        PictureSize::Box => "size of the box".to_string(),
+                        PictureSize::Em(n) => format!("{n:.1} characters"),
+                        PictureSize::Own => "its own size".to_string(),
+                    };
+                    let before = size;
+                    egui::ComboBox::from_id_salt(("pic-size", line.id)).selected_text(label(size)).width(120.0).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut size, PictureSize::Box, "size of the box").on_hover_text("As big as the box's ink on the page: it sits in the text like a character");
+                        if ui.selectable_label(matches!(size, PictureSize::Em(_)), "characters…").on_hover_text("A size you choose, counted in characters (em) on its longest side").clicked() && !matches!(size, PictureSize::Em(_)) {
+                            size = PictureSize::Em(2.0);
+                        }
+                        ui.selectable_value(&mut size, PictureSize::Own, "its own size").on_hover_text("The picture's own pixel size, never wider or taller than the reader's page");
+                    }).response.on_hover_text("How big the picture is in the book");
+                    if let PictureSize::Em(n) = &mut size {
+                        ui.add(egui::DragValue::new(n).range(0.3..=40.0).speed(0.05).suffix(" em")).on_hover_text("Characters on its longest side");
+                    }
+                    if size != before {
+                        self.snapshot();
+                        if let Some(l) = self.sel_line_mut() {
+                            l.picture_size = size;
+                        }
+                        self.changed();
+                    }
+                }
+                let plain = line.plain().trim().to_string();
+                if !plain.is_empty() && plain.chars().count() <= 4 {
+                    let same = self.pr.pages.iter().flat_map(|p| &p.lines).filter(|l| l.kind.in_book() && l.plain().trim() == plain && (l.shows_picture() != pic || l.picture_file != file || (pic && l.picture_size != size))).count();
+                    if same > 0 && ui.small_button(format!("same for every 「{plain}」 ({same})")).on_hover_text("Do the same for every line in the book with exactly this text (picture or text, and the chosen image)").clicked() {
+                        let n = self.set_pictures_where(|l| l.plain().trim() == plain, |l| {
+                            l.as_picture = pic;
+                            l.picture_file = if pic { file.clone() } else { None };
+                            if pic {
+                                l.picture_size = size;
+                            }
+                        });
+                        self.notify(format!("{n} line(s) reading 「{plain}」 now show {} in the book.", if file.is_some() { "your image" } else if pic { "their picture" } else { "their text" }));
+                    }
+                }
             }
             if line.kind == LineKind::Ruby {
                 if ui.small_button("Link reading").on_hover_text("Put this furigana box's reading onto the kanji of the line beside it").clicked() {
@@ -176,6 +333,23 @@ impl App {
                 self.settings.save();
             }
             ui.label(RichText::new("Shift/Ctrl+←→↑↓ resize · Alt move").small().color(MUTED));
+        });
+        let ink = self.selected_edge_ink();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if self.box_step_controls(ui) {
+                self.settings.save();
+            }
+            if let Some(ink) = ink {
+                let names = ["left", "top", "right", "bottom"];
+                let touching: Vec<&str> = (0..4).filter(|&k| ink[k] >= crate::views::EDGE_INK_MIN).map(|k| names[k]).collect();
+                if touching.is_empty() {
+                    ui.label(RichText::new("✓ no ink on the edges").small().color(OK));
+                } else {
+                    ui.label(RichText::new(format!("ink touches: {}", touching.join(", "))).small().color(BAD))
+                        .on_hover_text("Ink still touches these sides of the box: grow them (Shift+arrow) until they turn green");
+                }
+            }
         });
         let win_h = ctx.content_rect().height();
         let room = if line.vertical { (win_h * 0.25).clamp(165.0, 260.0) } else { avail_w - 16.0 };
@@ -248,7 +422,7 @@ impl App {
             let auto = self.page().map(|p| crate::structure::line_breaks(p, self.pr.page_vertical(p))).unwrap_or_default().into_iter().find(|b| b.0 == line.id).map(|b| b.1).unwrap_or(false);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(RichText::new("Paragraph (P):").small());
+                ui.label(RichText::new(if paragraph_key.is_empty() { "Paragraph:".to_string() } else { format!("Paragraph ({paragraph_key}):") }).small());
                 let mut np = line.new_paragraph;
                 ui.selectable_value(&mut np, None, format!("auto ({})", if auto { "new" } else { "cont." }));
                 ui.selectable_value(&mut np, Some(true), "starts here");
@@ -376,15 +550,203 @@ impl App {
         self.ruby = Some(RubyDialog { line_id, a, b, reading, parts: ps, per_char, just_opened: true });
     }
 
-    pub fn wrap_emphasis(&mut self) {
-        let Some((id, a, b)) = self.edit_sel else { return };
-        if a >= b {
-            self.warn("Select the characters to mark with emphasis dots first.");
+    /// Apply, change, or remove emphasis on the selected characters without losing ruby.
+    /// The selected characters as plain text (what the reader sees), when any are selected.
+    fn selected_plain(&self, line: &Line) -> Option<String> {
+        let (id, ma, mb) = self.edit_sel?;
+        if id != line.id || ma == mb {
+            return None;
+        }
+        let an = Annotated::parse(&line.text);
+        let n = an.chars.len();
+        let (a, b) = (markup_to_plain_index(&line.text, ma.min(mb)).min(n), markup_to_plain_index(&line.text, ma.max(mb)).min(n));
+        (a < b).then(|| an.chars[a..b].iter().collect())
+    }
+
+    /// Put a class from the book's custom CSS on the selected characters (or on every
+    /// occurrence of them in the book), for styling only: `.num`, `.dot`…
+    fn style_menu(&mut self, ui: &mut Ui, line: &Line) {
+        let classes = css_classes(&self.pr.info.custom_css);
+        let picked = self.selected_plain(line);
+        ui.menu_button("Style ▾", |ui| {
+            ui.set_min_width(250.0);
+            ui.label(RichText::new("Give the selected characters a class from the book's CSS (Book view → Custom CSS). It changes only how they look in the EPUB.").small().color(MUTED));
+            if classes.is_empty() {
+                ui.label(RichText::new("The book's CSS has no classes yet: add one below.").small().color(WARN));
+            }
+            let mut apply: Option<(EmphasisStyle, bool)> = None;
+            if let Some(n) = ClassName::new(ClassName::APART) {
+                ui.horizontal(|ui| {
+                    if ui.button("Keep apart").on_hover_text("！？ (or !! ??) stay two upright marks here instead of sharing one character square (縦中横)").clicked() {
+                        apply = Some((EmphasisStyle::Class(n), false));
+                        ui.close();
+                    }
+                    if let Some(t) = picked.as_ref() {
+                        if ui.small_button(format!("every 「{t}」")).on_hover_text("Keep these marks apart everywhere in the book").clicked() {
+                            apply = Some((EmphasisStyle::Class(n), true));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+            }
+            for c in classes.iter().filter(|c| c.as_str() != ClassName::APART) {
+                let Some(n) = ClassName::new(c) else { continue };
+                ui.horizontal(|ui| {
+                    if ui.button(format!(".{c}")).on_hover_text("Apply to the selected characters").clicked() {
+                        apply = Some((EmphasisStyle::Class(n), false));
+                        ui.close();
+                    }
+                    if let Some(t) = picked.as_ref() {
+                        if ui.small_button(format!("every 「{t}」")).on_hover_text("Apply to every place in the book where these characters appear (places already styled stay as they are)").clicked() {
+                            apply = Some((EmphasisStyle::Class(n), true));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.separator();
+            if ui.button("Remove style or emphasis from selection").clicked() {
+                self.wrap_emphasis(None);
+                ui.close();
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("New class").small().color(MUTED));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.new_class).hint_text("name").desired_width(90.0));
+                let add = ui.small_button("Add").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)));
+                if add {
+                    match ClassName::new(&self.new_class) {
+                        Some(n) => {
+                            let css = &mut self.pr.info.custom_css;
+                            if !css.is_empty() && !css.ends_with('\n') {
+                                css.push('\n');
+                            }
+                            css.push_str(&format!("\n.{} {{\n  \n}}\n", n.as_str()));
+                            self.new_class.clear();
+                            self.changed();
+                            self.notify(format!("Added .{} to the book's CSS: write its rules in Book view → Custom CSS.", n.as_str()));
+                        }
+                        None => self.warn("A class name uses letters, digits, - or _, and starts with a letter."),
+                    }
+                }
+            });
+            if let Some((style, everywhere)) = apply {
+                if everywhere {
+                    if let Some(t) = picked.clone() {
+                        self.style_everywhere(&t, style);
+                    }
+                } else {
+                    self.wrap_emphasis(Some(style));
+                }
+            }
+        });
+    }
+
+    /// Put `style` on every occurrence of `needle` in the book's text lines, where those
+    /// characters carry no style or emphasis yet. Each changed page can be undone.
+    pub fn style_everywhere(&mut self, needle: &str, style: EmphasisStyle) {
+        let pat: Vec<char> = needle.chars().collect();
+        if pat.is_empty() {
             return;
         }
+        let mut count = 0;
+        let mut pages = 0;
+        for pi in 0..self.pr.pages.len() {
+            let mut changed = false;
+            let before = self.pr.pages[pi].lines.clone();
+            for l in self.pr.pages[pi].lines.iter_mut().filter(|l| l.kind.in_book()) {
+                let n = apply_style_to_matches(&mut l.text, &pat, style);
+                if n > 0 {
+                    count += n;
+                    changed = true;
+                }
+            }
+            if changed {
+                pages += 1;
+                let id = self.pr.pages[pi].id;
+                self.undo.push((id, before));
+            }
+        }
+        while self.undo.len() > 80 {
+            self.undo.remove(0);
+        }
+        if count > 0 {
+            self.changed();
+        }
+        self.notify(format!("Styled {count} place(s) of 「{needle}」 on {pages} page(s)."));
+    }
+
+    /// Show (or stop showing) the scan's picture for every text line matching `pick`, with an
+    /// undo step for each changed page. Returns how many lines changed.
+    pub fn set_picture_where(&mut self, on: bool, pick: impl Fn(&Line) -> bool) -> usize {
+        self.set_pictures_where(|l| l.as_picture != on && pick(l), |l| {
+            l.as_picture = on;
+            if !on {
+                l.picture_file = None;
+            }
+        })
+    }
+
+    /// Change how every text line matching `pick` shows in the book (scan picture, chosen
+    /// image or text), with an undo step for each changed page. Returns how many lines changed.
+    pub fn set_pictures_where(&mut self, pick: impl Fn(&Line) -> bool, edit: impl Fn(&mut Line)) -> usize {
+        let mut n = 0;
+        for pi in 0..self.pr.pages.len() {
+            let before = self.pr.pages[pi].lines.clone();
+            let mut changed = false;
+            for l in self.pr.pages[pi].lines.iter_mut().filter(|l| l.kind.in_book()) {
+                if pick(l) {
+                    let was = (l.as_picture, l.picture_file.clone(), l.picture_size);
+                    edit(l);
+                    if was != (l.as_picture, l.picture_file.clone(), l.picture_size) {
+                        changed = true;
+                        n += 1;
+                    }
+                }
+            }
+            if changed {
+                let id = self.pr.pages[pi].id;
+                self.undo.push((id, before));
+            }
+        }
+        while self.undo.len() > 80 {
+            self.undo.remove(0);
+        }
+        if n > 0 {
+            self.changed();
+        }
+        n
+    }
+
+    pub fn wrap_emphasis(&mut self, style: Option<EmphasisStyle>) {
+        let Some((id, ma, mb)) = self.edit_sel else {
+            self.warn("Select the characters to mark with emphasis first.");
+            return;
+        };
+        if ma == mb {
+            self.warn("Select the characters to mark with emphasis first.");
+            return;
+        }
+        let Some(line) = self.sel_line().filter(|l| l.id == id).cloned() else { return };
+        let mut an = Annotated::parse(&line.text);
+        let n = an.chars.len();
+        let (mut a, mut b) = (markup_to_plain_index(&line.text, ma).min(n), markup_to_plain_index(&line.text, mb).min(n));
+        if b < a {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if a >= b {
+            self.warn("Select the visible characters to mark with emphasis first.");
+            return;
+        }
+        self.snapshot();
+        an.emph.retain(|e| e.b <= a || e.a >= b);
+        if let Some(style) = style {
+            an.emph.push(Emphasis { a, b, style });
+            an.emph.sort_by_key(|e| (e.a, e.b));
+        }
         if let Some(l) = self.sel_line_mut().filter(|l| l.id == id) {
-            let s = char_slice(&l.text, a, b);
-            l.text = format!("{}《《{}》》{}", char_slice(&l.text, 0, a), plain_text(&s), l.text.chars().skip(b).collect::<String>());
+            l.text = an.render();
         }
         self.changed();
     }
@@ -549,4 +911,63 @@ impl App {
             self.focus_editor = true;
         }
     }
+}
+
+/// Put `style` on every place `pat` appears in a line's visible text, where none of those
+/// characters is styled or emphasised yet. Returns how many places were styled.
+pub fn apply_style_to_matches(text: &mut String, pat: &[char], style: EmphasisStyle) -> usize {
+    let mut an = Annotated::parse(text);
+    let n = an.chars.len();
+    let m = pat.len();
+    if m == 0 || n < m {
+        return 0;
+    }
+    let mut k = 0;
+    let mut count = 0;
+    while k + m <= n {
+        if an.chars[k..k + m] == *pat && !an.emph.iter().any(|e| e.a < k + m && e.b > k) {
+            an.emph.push(Emphasis { a: k, b: k + m, style });
+            count += 1;
+            k += m;
+        } else {
+            k += 1;
+        }
+    }
+    if count > 0 {
+        an.emph.sort_by_key(|e| (e.a, e.b));
+        *text = an.render();
+    }
+    count
+}
+
+#[cfg(test)]
+mod style_tests {
+    use super::*;
+
+    #[test]
+    fn a_style_class_round_trips_and_reaches_the_epub() {
+        let num = EmphasisStyle::Class(ClassName::new("num").unwrap());
+        let mut t = "第66期名人戦、｜筒隠《つつ・かくし》は66手目".to_string();
+        assert_eq!(apply_style_to_matches(&mut t, &['6', '6'], num), 2);
+        assert_eq!(t, "第《《#num｜66》》期名人戦、｜筒隠《つつ・かくし》は《《#num｜66》》手目");
+        assert_eq!(plain_text(&t), "第66期名人戦、筒隠は66手目");
+        // already styled places are left alone
+        assert_eq!(apply_style_to_matches(&mut t, &['6', '6'], num), 0);
+        let x = crate::epub::inline(&t, false);
+        assert!(x.contains("<span class=\"num\">66</span>"), "{x}");
+        // turning emphasis off for the export keeps the person's styling
+        let mut info = BookInfo::default();
+        info.keep_emphasis = false;
+        assert!(crate::epub::strip_marks(&info, &t).contains("《《#num｜66》》"));
+        assert_eq!(css_classes(".num {\n text-orientation: upright;\n}\n/* .old */\n.dot, p.x { a: b }\n@media x { .in { } }"), vec!["num", "dot", "x"]);
+    }
+}
+
+/// Ask for a picture file to stand in for a box in the book.
+pub fn pick_box_picture() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Choose a picture for this box")
+        .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "tif", "tiff", "avif"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
 }

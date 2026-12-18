@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn fc_match(pattern: &str) -> Option<(PathBuf, u32)> {
-    let out = std::process::Command::new("fc-match").args(["-f", "%{file}|%{index}", pattern]).output().ok()?;
+    let out = crate::paths::command("fc-match").args(["-f", "%{file}|%{index}", pattern]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     let (f, i) = s.split_once('|')?;
     let p = PathBuf::from(f.trim());
@@ -25,7 +25,24 @@ pub struct FontChoice {
 
 /// The Japanese fonts installed on this computer (from fontconfig).
 pub fn japanese_fonts() -> Vec<FontChoice> {
-    let Ok(out) = std::process::Command::new("fc-list").args([":lang=ja", "-f", "%{file}|%{index}|%{family[0]}|%{style[0]}\n"]).output() else { return vec![] };
+    if cfg!(windows) {
+        // no fontconfig on Windows: the Japanese fonts Windows comes with
+        let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts");
+        return [
+            ("Yu Mincho", "yumin.ttf"),
+            ("Yu Gothic", "YuGothM.ttc"),
+            ("MS Mincho", "msmincho.ttc"),
+            ("MS Gothic", "msgothic.ttc"),
+            ("Meiryo", "meiryo.ttc"),
+            ("BIZ UDMincho", "BIZ-UDMinchoM.ttc"),
+            ("BIZ UDGothic", "BIZ-UDGothicR.ttc"),
+        ]
+        .iter()
+        .filter(|(_, f)| dir.join(f).exists())
+        .map(|(n, f)| FontChoice { label: n.to_string(), spec: format!("{}|0", dir.join(f).display()) })
+        .collect();
+    }
+    let Ok(out) = crate::paths::command("fc-list").args([":lang=ja", "-f", "%{file}|%{index}|%{family[0]}|%{style[0]}\n"]).output() else { return vec![] };
     let mut v: Vec<FontChoice> = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| {

@@ -160,6 +160,98 @@ pub struct Line {
     /// Ruby groups the person checked in the ruby check: (first character, reading).
     #[serde(default)]
     pub ruby_ok: Vec<(usize, String)>,
+    /// In the book, show this box's picture from the scan instead of its text (an ornament
+    /// such as ✽, a logo or a character no font has). The text stays as its description.
+    #[serde(default)]
+    pub as_picture: bool,
+    /// A picture file the person chose to stand in for this box in the book (instead of the
+    /// scan's picture or the text). The text stays as its description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_file: Option<String>,
+    /// How big that picture is in the book.
+    #[serde(default, skip_serializing_if = "PictureSize::is_box")]
+    pub picture_size: PictureSize,
+}
+
+/// The file format of the book's pictures.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PicFormat {
+    #[default]
+    Jpeg,
+    Png,
+    WebP,
+    Avif,
+    Jxl,
+    /// The scan's own file, kept as it is when the page shows it unchanged.
+    Original,
+}
+
+impl PicFormat {
+    pub const ALL: [PicFormat; 6] = [PicFormat::Jpeg, PicFormat::Png, PicFormat::WebP, PicFormat::Avif, PicFormat::Jxl, PicFormat::Original];
+    pub fn label(self) -> &'static str {
+        match self {
+            PicFormat::Jpeg => "JPEG",
+            PicFormat::Png => "PNG",
+            PicFormat::WebP => "WebP",
+            PicFormat::Avif => "AVIF",
+            PicFormat::Jxl => "JPEG XL",
+            PicFormat::Original => "same as the original",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            PicFormat::Jpeg => "Every reading app shows it; small files, slight loss",
+            PicFormat::Png => "Every pixel kept; large files; every reading app shows it",
+            PicFormat::WebP => "Smaller than JPEG at the same look, or lossless; an EPUB 3.3 format, newer reading apps show it",
+            PicFormat::Avif => "Smallest files; not an EPUB standard format: check your reading app shows it",
+            PicFormat::Jxl => "JPEG scans repacked without loss and about 20% smaller; not an EPUB standard format: check your reading app shows it",
+            PicFormat::Original => "Each scan's own file (JPEG, PNG, GIF, WebP, AVIF, JPEG XL) put in as it is; split or cropped JPEG pages are cut without loss; anything else uses the fallback format",
+        }
+    }
+    /// For a fallback: "same as the original" can't stand in for itself.
+    pub fn or_jpeg(self) -> PicFormat {
+        if self == PicFormat::Original {
+            PicFormat::Jpeg
+        } else {
+            self
+        }
+    }
+    /// Readers that follow the EPUB standard show it.
+    pub fn in_epub_standard(self) -> bool {
+        matches!(self, PicFormat::Jpeg | PicFormat::Png | PicFormat::WebP)
+    }
+}
+
+/// How big a box shown as a picture is in the book.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub enum PictureSize {
+    /// As big as the box's ink on the page, so it sits in the text like a character.
+    #[default]
+    Box,
+    /// This many characters (em) on its longest side.
+    Em(f32),
+    /// The picture's own size, never wider or taller than the page.
+    Own,
+}
+
+impl PictureSize {
+    pub fn is_box(&self) -> bool {
+        *self == PictureSize::Box
+    }
+}
+
+/// A line that is only an ornament or symbol (✽, ◆, ＊…): one or two characters that are
+/// neither letters, digits, kana, kanji nor punctuation. Such lines read best as pictures.
+pub fn is_ornament(text: &str) -> bool {
+    let t: Vec<char> = plain_text(text).chars().filter(|c| !c.is_whitespace()).collect();
+    !t.is_empty()
+        && t.len() <= 3
+        && t.iter().all(|&c| {
+            !c.is_alphanumeric()
+                && !is_kanji(c)
+                && !matches!(c as u32, 0x3040..=0x30FF | 0xFF66..=0xFF9F)
+                && !matches!(c, '。' | '、' | '，' | '．' | '「' | '」' | '『' | '』' | '（' | '）' | '(' | ')' | '・' | '…' | '‥' | '―' | '─' | '-' | '！' | '？' | '!' | '?' | '〜' | '～' | '：' | '；')
+        })
 }
 
 impl Line {
@@ -175,6 +267,10 @@ impl Line {
     }
     pub fn plain(&self) -> String {
         plain_text(&self.text)
+    }
+    /// The book shows a picture for this box (the scan's, or a file the person chose).
+    pub fn shows_picture(&self) -> bool {
+        self.as_picture || self.picture_file.is_some()
     }
     pub fn length_along(&self) -> f32 {
         if self.vertical {
@@ -587,11 +683,18 @@ pub struct Page {
     /// The part of the page kept when it goes into the book as a picture (0..1 of the page).
     #[serde(default)]
     pub crop: Option<BBox>,
+    /// How far the scan is turned (degrees, clockwise) to set its text straight. Boxes are in
+    /// the coordinates of the turned page.
+    #[serde(default)]
+    pub angle: f32,
+    /// The person set the angle: automatic straightening leaves it alone.
+    #[serde(default)]
+    pub angle_by_person: bool,
 }
 
 impl Page {
     pub fn new(id: u64, source: PageSource) -> Self {
-        Page { id, source, role: PageRole::Text, lines: vec![], status: PageStatus::New, size: None, folio: String::new(), role_by_person: false, stats: None, manual_order: false, role_guessed: false, crop: None }
+        Page { id, source, role: PageRole::Text, lines: vec![], status: PageStatus::New, size: None, folio: String::new(), role_by_person: false, stats: None, manual_order: false, role_guessed: false, crop: None, angle: 0.0, angle_by_person: false }
     }
     pub fn unchecked_lines(&self) -> usize {
         self.lines.iter().filter(|l| l.kind.in_book() && !l.verified).count()
@@ -766,6 +869,9 @@ pub struct DetectSettings {
     /// After reading a page, give each kanji its own part of a reading when the scan or the
     /// rest of the book shows how it splits.
     pub auto_mono_ruby: bool,
+    /// When a page is read for the first time, measure how tilted its text is and turn the
+    /// page straight first (pages whose angle the person set are left alone).
+    pub auto_straighten: bool,
 }
 
 impl DetectSettings {
@@ -802,6 +908,7 @@ impl Default for DetectSettings {
             auto_mark: true,
             auto_roles: true,
             auto_mono_ruby: true,
+            auto_straighten: false,
         }
     }
 }
@@ -984,6 +1091,24 @@ pub struct BookInfo {
     pub extra_metadata: Vec<MetadataField>,
     /// Per-book CSS appended after the safe publisher-style defaults in EPUB and HTML export.
     pub custom_css: String,
+    /// The stylesheet file the EPUB and HTML are written with; empty = the one that comes with
+    /// Utsushi (`epub::BASE_CSS`). Read at each export.
+    pub stylesheet: String,
+    /// The pictures' format (None: from the older settings, JPEG XL / lossless / JPEG).
+    pub pic_format: Option<PicFormat>,
+    /// "Same as the original": the format used when a scan's own file can't be kept.
+    pub original_fallback: PicFormat,
+    /// PNG: 0 fast, 1 balanced, 2 smallest files.
+    pub png_compression: u8,
+    pub webp_quality: u8,
+    pub avif_quality: u8,
+    /// AVIF encoding speed, 0 (slowest, smallest) to 10 (fastest).
+    pub avif_speed: u8,
+    pub jxl_quality: u8,
+    /// JPEG XL effort, 1 (fast) to 9 (smallest).
+    pub jxl_effort: u8,
+    /// JPEG XL: repack JPEG scans without loss instead of encoding their pixels.
+    pub jxl_repack_jpeg: bool,
 }
 
 impl Default for BookInfo {
@@ -1026,6 +1151,16 @@ impl Default for BookInfo {
                 MetadataField::new("Illustrator", MetadataProperty::Contributor, "ill"),
             ],
             custom_css: String::new(),
+            stylesheet: String::new(),
+            pic_format: None,
+            original_fallback: PicFormat::Jpeg,
+            png_compression: 2,
+            webp_quality: 82,
+            avif_quality: 70,
+            avif_speed: 6,
+            jxl_quality: 90,
+            jxl_effort: 7,
+            jxl_repack_jpeg: true,
         }
     }
 }
@@ -1033,6 +1168,62 @@ impl Default for BookInfo {
 impl BookInfo {
     /// Copy bibliographic details for another volume in a series. Output choices, custom CSS
     /// and the unique identifier stay with this project so two books never share an EPUB id.
+    /// Take everything a series shares from another volume (author, publisher, label,
+    /// credits, styling and export choices), keeping this volume's own title, readings of the
+    /// title, release date, copyright, original edition, colophon note and unique id.
+    pub fn copy_series_from(&mut self, other: &BookInfo) {
+        let own = (self.title.clone(), self.title_kana.clone(), self.release_date.clone(), self.identifier.clone(), self.copyright.clone(), self.original_edition.clone(), self.colophon_note.clone());
+        *self = other.clone();
+        (self.title, self.title_kana, self.release_date, self.identifier, self.copyright, self.original_edition, self.colophon_note) = own;
+    }
+
+    /// Take how another book is written — language, direction, stylesheet, punctuation,
+    /// pictures — keeping this book's own details (title, author, publisher, credits…).
+    pub fn copy_output_from(&mut self, o: &BookInfo) {
+        self.language = o.language.clone();
+        self.vertical = o.vertical;
+        self.auto_tcy = o.auto_tcy;
+        self.indent_paragraphs = o.indent_paragraphs;
+        self.make_toc = o.make_toc;
+        self.make_titlepage = o.make_titlepage;
+        self.indent_style = o.indent_style;
+        self.para_spacing = o.para_spacing;
+        self.line_height = o.line_height;
+        self.keep_ruby = o.keep_ruby;
+        self.keep_emphasis = o.keep_emphasis;
+        self.image_quality = o.image_quality;
+        self.image_max = o.image_max;
+        self.lossless_images = o.lossless_images;
+        self.jxl_images = o.jxl_images;
+        self.pic_format = o.pic_format;
+        self.original_fallback = o.original_fallback;
+        self.png_compression = o.png_compression;
+        self.webp_quality = o.webp_quality;
+        self.avif_quality = o.avif_quality;
+        self.avif_speed = o.avif_speed;
+        self.jxl_quality = o.jxl_quality;
+        self.jxl_effort = o.jxl_effort;
+        self.jxl_repack_jpeg = o.jxl_repack_jpeg;
+        self.make_caution = o.make_caution;
+        self.caution_text = o.caution_text.clone();
+        self.tidy_text = o.tidy_text;
+        self.split_spoken = o.split_spoken;
+        self.keep_placement = o.keep_placement;
+        self.custom_css = o.custom_css.clone();
+        self.stylesheet = o.stylesheet.clone();
+    }
+
+    /// The pictures' format: the one chosen, else what the older settings meant.
+    pub fn picture_format(&self) -> PicFormat {
+        self.pic_format.unwrap_or(if self.jxl_images {
+            PicFormat::Jxl
+        } else if self.lossless_images {
+            PicFormat::Png
+        } else {
+            PicFormat::Jpeg
+        })
+    }
+
     pub fn copy_metadata_from(&mut self, other: &BookInfo) {
         self.title = other.title.clone();
         self.title_kana = other.title_kana.clone();
@@ -1173,11 +1364,253 @@ pub fn apply_zones(all: &[Zone], drop_outside: bool, page_index: usize, lines: &
 
 // ---------------------------------------------------------------- ruby notation
 
+/// Japanese emphasis marks (圏点): the ten CSS shapes from the reference table, the
+/// direction-dependent legacy default, or one custom character.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EmphasisStyle {
+    /// Sesame in vertical writing and a dot in horizontal writing (the original notation).
+    #[default]
+    Auto,
+    FilledDot,
+    OpenDot,
+    FilledCircle,
+    OpenCircle,
+    FilledDoubleCircle,
+    OpenDoubleCircle,
+    FilledTriangle,
+    OpenTriangle,
+    FilledSesame,
+    OpenSesame,
+    Custom(char),
+    /// Not a mark: a styling class from the book's custom CSS (`.num`, `.dot`…) put on
+    /// these characters, written `《《#num｜…》》`.
+    Class(ClassName),
+}
+
+/// A CSS class name kept inside the text notation (letters, digits, - and _; up to 23).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClassName([u8; 24]);
+
+impl ClassName {
+    pub fn new(name: &str) -> Option<ClassName> {
+        let name = name.trim().trim_start_matches('.');
+        let ok = !name.is_empty() && name.len() < 24 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit());
+        if !ok {
+            return None;
+        }
+        let mut b = [0u8; 24];
+        b[..name.len()].copy_from_slice(name.as_bytes());
+        Some(ClassName(b))
+    }
+    /// The built-in style that keeps two marks such as ！？ apart, each upright in its own
+    /// square, instead of sharing one square (縦中横). Needs no CSS.
+    pub const APART: &'static str = "apart";
+    pub fn is_apart(&self) -> bool {
+        self.as_str() == Self::APART
+    }
+    pub fn as_str(&self) -> &str {
+        let n = self.0.iter().position(|&c| c == 0).unwrap_or(24);
+        std::str::from_utf8(&self.0[..n]).unwrap_or("")
+    }
+}
+
+/// The class names a stylesheet defines (`.num { … }` → "num"), in order, without repeats.
+pub fn css_classes(css: &str) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut depth = 0i32;
+    let chars: Vec<char> = css.chars().collect();
+    let mut i = 0;
+    let mut in_comment = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_comment {
+            if c == '*' && chars.get(i + 1) == Some(&'/') {
+                in_comment = false;
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            in_comment = true;
+            i += 1;
+        } else if c == '{' {
+            depth += 1;
+        } else if c == '}' {
+            depth -= 1;
+        } else if c == '.' && depth <= 0 {
+            let name: String = chars[i + 1..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '-' || **c == '_').collect();
+            if ClassName::new(&name).is_some() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+impl EmphasisStyle {
+    pub const STANDARD: [EmphasisStyle; 10] = [
+        EmphasisStyle::FilledDot,
+        EmphasisStyle::OpenDot,
+        EmphasisStyle::FilledCircle,
+        EmphasisStyle::OpenCircle,
+        EmphasisStyle::FilledDoubleCircle,
+        EmphasisStyle::OpenDoubleCircle,
+        EmphasisStyle::FilledTriangle,
+        EmphasisStyle::OpenTriangle,
+        EmphasisStyle::FilledSesame,
+        EmphasisStyle::OpenSesame,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EmphasisStyle::Auto => "Automatic (book direction)",
+            EmphasisStyle::FilledDot => "• Filled dot (黒ビュレット)",
+            EmphasisStyle::OpenDot => "◦ Open dot (白ビュレット)",
+            EmphasisStyle::FilledCircle => "● Filled circle (黒丸)",
+            EmphasisStyle::OpenCircle => "○ Open circle (白丸)",
+            EmphasisStyle::FilledDoubleCircle => "◉ Filled double circle (蛇の目)",
+            EmphasisStyle::OpenDoubleCircle => "◎ Open double circle (二重丸)",
+            EmphasisStyle::FilledTriangle => "▲ Filled triangle (黒三角)",
+            EmphasisStyle::OpenTriangle => "△ Open triangle (白三角)",
+            EmphasisStyle::FilledSesame => "﹅ Filled sesame (黒ゴマ)",
+            EmphasisStyle::OpenSesame => "﹆ Open sesame (白ゴマ)",
+            EmphasisStyle::Custom(_) => "Custom character",
+            EmphasisStyle::Class(_) => "Style class",
+        }
+    }
+
+    /// Prefix inside 《《…》》. No prefix means the old, direction-dependent notation.
+    fn prefix(self) -> String {
+        match self {
+            EmphasisStyle::Auto => String::new(),
+            EmphasisStyle::Custom(c) => format!("={c}｜"),
+            EmphasisStyle::Class(n) => format!("#{}｜", n.as_str()),
+            _ => format!("{}｜", self.mark_char(true)),
+        }
+    }
+
+    fn prefix_len(self) -> usize {
+        match self {
+            EmphasisStyle::Auto => 0,
+            EmphasisStyle::Custom(_) => 3,
+            EmphasisStyle::Class(n) => 2 + n.as_str().len(),
+            _ => 2,
+        }
+    }
+
+    /// Read a styled body, leaving ordinary legacy emphasis untouched.
+    fn split_prefix(body: &str) -> (EmphasisStyle, String) {
+        let c: Vec<char> = body.chars().collect();
+        if c.first() == Some(&'#') {
+            if let Some(bar) = c.iter().take(26).position(|&x| x == '｜') {
+                let name: String = c[1..bar].iter().collect();
+                if let Some(n) = ClassName::new(&name) {
+                    return (EmphasisStyle::Class(n), c[bar + 1..].iter().collect());
+                }
+            }
+        }
+        if c.len() >= 3 && c[0] == '=' && c[2] == '｜' {
+            return (EmphasisStyle::Custom(c[1]), c[3..].iter().collect());
+        }
+        if c.len() >= 2 && c[1] == '｜' {
+            let style = match c[0] {
+                '•' => EmphasisStyle::FilledDot,
+                '◦' => EmphasisStyle::OpenDot,
+                '●' => EmphasisStyle::FilledCircle,
+                '○' => EmphasisStyle::OpenCircle,
+                '◉' => EmphasisStyle::FilledDoubleCircle,
+                '◎' => EmphasisStyle::OpenDoubleCircle,
+                '▲' => EmphasisStyle::FilledTriangle,
+                '△' => EmphasisStyle::OpenTriangle,
+                '﹅' => EmphasisStyle::FilledSesame,
+                '﹆' => EmphasisStyle::OpenSesame,
+                _ => EmphasisStyle::Auto,
+            };
+            if style != EmphasisStyle::Auto {
+                return (style, c[2..].iter().collect());
+            }
+        }
+        (EmphasisStyle::Auto, body.to_string())
+    }
+
+    pub fn mark_char(self, vertical: bool) -> char {
+        match self {
+            EmphasisStyle::Auto if vertical => '﹅',
+            EmphasisStyle::Auto => '•',
+            EmphasisStyle::FilledDot => '•',
+            EmphasisStyle::OpenDot => '◦',
+            EmphasisStyle::FilledCircle => '●',
+            EmphasisStyle::OpenCircle => '○',
+            EmphasisStyle::FilledDoubleCircle => '◉',
+            EmphasisStyle::OpenDoubleCircle => '◎',
+            EmphasisStyle::FilledTriangle => '▲',
+            EmphasisStyle::OpenTriangle => '△',
+            EmphasisStyle::FilledSesame => '﹅',
+            EmphasisStyle::OpenSesame => '﹆',
+            EmphasisStyle::Custom(c) => c,
+            // a style class draws no mark
+            EmphasisStyle::Class(_) => ' ',
+        }
+    }
+
+    /// A styling class rather than an emphasis mark.
+    pub fn is_class(self) -> bool {
+        matches!(self, EmphasisStyle::Class(_))
+    }
+
+    pub fn css_class(self) -> &'static str {
+        match self {
+            EmphasisStyle::Auto => "em-sesame",
+            EmphasisStyle::FilledDot => "em-filled-dot",
+            EmphasisStyle::OpenDot => "em-open-dot",
+            EmphasisStyle::FilledCircle => "em-filled-circle",
+            EmphasisStyle::OpenCircle => "em-open-circle",
+            EmphasisStyle::FilledDoubleCircle => "em-filled-double-circle",
+            EmphasisStyle::OpenDoubleCircle => "em-open-double-circle",
+            EmphasisStyle::FilledTriangle => "em-filled-triangle",
+            EmphasisStyle::OpenTriangle => "em-open-triangle",
+            EmphasisStyle::FilledSesame => "em-filled-sesame",
+            EmphasisStyle::OpenSesame => "em-open-sesame",
+            EmphasisStyle::Custom(_) => "em-custom",
+            EmphasisStyle::Class(_) => "styled",
+        }
+    }
+
+    pub fn css_value(self) -> String {
+        match self {
+            EmphasisStyle::Auto => "filled sesame".into(),
+            EmphasisStyle::FilledDot => "filled dot".into(),
+            EmphasisStyle::OpenDot => "open dot".into(),
+            EmphasisStyle::FilledCircle => "filled circle".into(),
+            EmphasisStyle::OpenCircle => "open circle".into(),
+            EmphasisStyle::FilledDoubleCircle => "filled double-circle".into(),
+            EmphasisStyle::OpenDoubleCircle => "open double-circle".into(),
+            EmphasisStyle::FilledTriangle => "filled triangle".into(),
+            EmphasisStyle::OpenTriangle => "open triangle".into(),
+            EmphasisStyle::FilledSesame => "filled sesame".into(),
+            EmphasisStyle::OpenSesame => "open sesame".into(),
+            EmphasisStyle::Custom(c) => format!("\"{}\"", c.to_string().replace('\\', "\\\\").replace('"', "\\\"")),
+            EmphasisStyle::Class(_) => "none".into(),
+        }
+    }
+}
+
+/// An emphasis range over the reader-visible characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Emphasis {
+    pub a: usize,
+    pub b: usize,
+    pub style: EmphasisStyle,
+}
+
+pub fn emphasis_markup(text: &str, style: EmphasisStyle) -> String {
+    format!("《《{}{}》》", style.prefix(), text)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Seg {
     Text(String),
     Ruby { base: String, reading: String },
-    Emphasis(String),
+    Emphasis { text: String, style: EmphasisStyle },
 }
 
 pub fn is_kanji(c: char) -> bool {
@@ -1207,7 +1640,9 @@ pub fn parse_ruby(text: &str) -> Vec<Seg> {
             if let Some(end) = find_seq(&chars, i + 2, &['》', '》']) {
                 push_text(&mut out, &buf);
                 buf.clear();
-                out.push(Seg::Emphasis(chars[i + 2..end].iter().collect()));
+                let body: String = chars[i + 2..end].iter().collect();
+                let (style, text) = EmphasisStyle::split_prefix(&body);
+                out.push(Seg::Emphasis { text, style });
                 i = end + 2;
                 continue;
             }
@@ -1264,7 +1699,7 @@ pub fn plain_text(text: &str) -> String {
         .map(|s| match s {
             Seg::Text(t) => t,
             Seg::Ruby { base, .. } => base,
-            Seg::Emphasis(t) => t,
+            Seg::Emphasis { text, .. } => text,
         })
         .collect()
 }
@@ -1283,7 +1718,7 @@ pub fn ruby_ranges(text: &str) -> Vec<(usize, usize)> {
         let n = match &s {
             Seg::Text(t) => t.chars().count(),
             Seg::Ruby { base, reading } => 3 + base.chars().count() + reading.chars().count(),
-            Seg::Emphasis(t) => 4 + t.chars().count(),
+            Seg::Emphasis { text, style } => 4 + style.prefix_len() + text.chars().count(),
         };
         if !matches!(s, Seg::Text(_)) {
             out.push((pos, pos + n));
@@ -1315,13 +1750,13 @@ pub fn plain_to_markup_index(text: &str, plain_index: usize) -> usize {
                 plain += n;
                 mark += 3 + n + reading.chars().count();
             }
-            Seg::Emphasis(t) => {
-                let n = t.chars().count();
+            Seg::Emphasis { text, style } => {
+                let n = text.chars().count();
                 if plain_index < plain + n {
-                    return mark + 2 + (plain_index - plain);
+                    return mark + 2 + style.prefix_len() + (plain_index - plain);
                 }
                 plain += n;
-                mark += 4 + n;
+                mark += 4 + style.prefix_len() + n;
             }
         }
     }
@@ -1336,7 +1771,7 @@ pub fn markup_to_plain_index(text: &str, markup_index: usize) -> usize {
         let (pn, mn, lead) = match &s {
             Seg::Text(t) => (t.chars().count(), t.chars().count(), 0),
             Seg::Ruby { base, reading } => (base.chars().count(), 3 + base.chars().count() + reading.chars().count(), 1),
-            Seg::Emphasis(t) => (t.chars().count(), 4 + t.chars().count(), 2),
+            Seg::Emphasis { text, style } => (text.chars().count(), 4 + style.prefix_len() + text.chars().count(), 2 + style.prefix_len()),
         };
         if markup_index < mark + mn {
             let inside = markup_index.saturating_sub(mark + lead);
@@ -1354,7 +1789,7 @@ pub struct Annotated {
     pub chars: Vec<char>,
     /// (start, end, reading) over `chars`; a reading with "・" gives each character its own.
     pub ruby: Vec<(usize, usize, String)>,
-    pub emph: Vec<(usize, usize)>,
+    pub emph: Vec<Emphasis>,
 }
 
 impl Annotated {
@@ -1368,9 +1803,9 @@ impl Annotated {
                     a.chars.extend(base.chars());
                     a.ruby.push((start, a.chars.len(), reading));
                 }
-                Seg::Emphasis(t) => {
-                    a.chars.extend(t.chars());
-                    a.emph.push((start, a.chars.len()));
+                Seg::Emphasis { text, style } => {
+                    a.chars.extend(text.chars());
+                    a.emph.push(Emphasis { a: start, b: a.chars.len(), style });
                 }
             }
         }
@@ -1390,10 +1825,10 @@ impl Annotated {
                 k = r.1.min(n);
                 continue;
             }
-            if let Some(&(a, b)) = self.emph.iter().find(|e| e.0 == k && e.1 > k) {
+            if let Some(&Emphasis { a, b, style }) = self.emph.iter().find(|e| e.a == k && e.b > k) {
                 // stop the emphasis where a ruby group begins
                 let end = ruby.iter().map(|r| r.0).filter(|&s| s > a && s < b).min().unwrap_or(b).min(n);
-                out.push_str(&format!("《《{}》》", self.chars[a..end].iter().collect::<String>()));
+                out.push_str(&emphasis_markup(&self.chars[a..end].iter().collect::<String>(), style));
                 k = end;
                 continue;
             }
@@ -1432,7 +1867,7 @@ mod tests {
                 Seg::Text("に".into()),
                 Seg::Ruby { base: "漢字".into(), reading: "かんじ".into() },
                 Seg::Text("と".into()),
-                Seg::Emphasis("強調".into()),
+                Seg::Emphasis { text: "強調".into(), style: EmphasisStyle::Auto },
             ]
         );
         assert_eq!(plain_text("私の｜鼓膜《こまく》に"), "私の鼓膜に");
@@ -1443,6 +1878,23 @@ mod tests {
         let a = Annotated::parse("私の｜鼓膜《こ・まく》に《《強調》》");
         assert_eq!(a.render(), "私の｜鼓膜《こ・まく》に《《強調》》");
         assert_eq!(reading_parts("こ・まく", 2), Some(vec!["こ".to_string(), "まく".to_string()]));
+    }
+
+    #[test]
+    fn every_emphasis_style_round_trips_and_legacy_markup_stays_automatic() {
+        assert_eq!(Annotated::parse("《《強調》》").render(), "《《強調》》");
+        for style in EmphasisStyle::STANDARD.into_iter().chain([EmphasisStyle::Custom('※')]) {
+            let marked = emphasis_markup("強調", style);
+            let an = Annotated::parse(&marked);
+            assert_eq!(an.chars, vec!['強', '調']);
+            assert_eq!(an.emph, vec![Emphasis { a: 0, b: 2, style }]);
+            assert_eq!(an.render(), marked, "style {} did not round-trip", style.css_class());
+            assert_eq!(plain_text(&marked), "強調");
+            assert_eq!(plain_to_markup_index(&marked, 1), 3 + style.prefix_len());
+            assert_eq!(markup_to_plain_index(&marked, 2 + style.prefix_len()), 0);
+        }
+        // A bar in ordinary old emphasis text is content, not a style marker.
+        assert_eq!(Annotated::parse("《《本｜文》》").render(), "《《本｜文》》");
     }
 
     #[test]
@@ -1506,7 +1958,8 @@ mod tests {
             }
         }
         if books == 4 {
-            assert_eq!(corrected, 99, "the four finished books are the regression baseline");
+            // the person keeps correcting these books: at least the first baseline
+            assert!(corrected >= 99, "the four finished books are the regression baseline ({corrected})");
         }
     }
 

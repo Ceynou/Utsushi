@@ -46,7 +46,23 @@ pub fn esc(s: &str) -> String {
 /// Plain text → XHTML, with 縦中横 for short runs of half-width digits/letters and !?.
 fn inline_text(s: &str, tcy: bool) -> String {
     if !tcy {
-        return esc(s);
+        // half-width ! and ? in Japanese text become full-width, so a vertical book never
+        // lays them sideways; after an English word they stay as they are
+        let chars: Vec<char> = s.chars().collect();
+        let mut t = String::new();
+        for (k, &c) in chars.iter().enumerate() {
+            let mut back = k;
+            while back > 0 && matches!(chars[back - 1], '!' | '?') {
+                back -= 1;
+            }
+            let english = back > 0 && chars[back - 1].is_ascii_alphanumeric();
+            t.push(match c {
+                '!' if !english => '！',
+                '?' if !english => '？',
+                o => o,
+            });
+        }
+        return esc(&t);
     }
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::new();
@@ -71,23 +87,33 @@ fn inline_text(s: &str, tcy: bool) -> String {
             i = j;
             continue;
         }
+        // ! and ?: a pair (!? !! ??) shares one square (縦中横); a lone mark or a longer run
+        // is set full-width and explicitly upright, since many vertical EPUB readers turn a
+        // half-width ! or ? sideways
         let bang = |c: char| matches!(c, '!' | '?' | '！' | '？');
-        if bang(c) && i + 1 < chars.len() && bang(chars[i + 1]) && (i + 2 >= chars.len() || !bang(chars[i + 2])) {
+        if bang(c) {
+            let mut j = i;
+            while j < chars.len() && bang(chars[j]) {
+                j += 1;
+            }
             let half = |c: char| match c {
                 '！' => '!',
                 '？' => '?',
                 o => o,
             };
-            out.push_str(&format!("<span class=\"tcy\">{}{}</span>", half(c), half(chars[i + 1])));
-            i += 2;
-            continue;
-        }
-        // A lone half-width question mark is rotated sideways by many vertical EPUB
-        // readers, while a full-width one is upright. Give both spellings the same,
-        // explicit upright form; a !? pair above still shares one square (縦中横).
-        if matches!(c, '?' | '？') {
-            out.push_str("<span class=\"upright\">？</span>");
-            i += 1;
+            let full = |c: char| match c {
+                '!' => '！',
+                '?' => '？',
+                o => o,
+            };
+            if j - i == 2 {
+                out.push_str(&format!("<span class=\"tcy\">{}{}</span>", half(c), half(chars[i + 1])));
+            } else {
+                for &m in &chars[i..j] {
+                    out.push_str(&format!("<span class=\"upright\">{}</span>", full(m)));
+                }
+            }
+            i = j;
             continue;
         }
         out.push_str(&esc(&c.to_string()));
@@ -103,7 +129,26 @@ pub fn inline(text: &str, tcy: bool) -> String {
     for seg in parse_ruby(text) {
         match seg {
             Seg::Text(t) => out.push_str(&inline_text(&t, tcy)),
-            Seg::Emphasis(t) => out.push_str(&format!("<span class=\"em-sesame\">{}</span>", inline_text(&t, tcy))),
+            Seg::Emphasis { text, style } => {
+                if let EmphasisStyle::Class(n) = style {
+                    if n.is_apart() {
+                        // each character on its own: ！？ stay two upright marks
+                        for c in text.chars() {
+                            out.push_str(&inline_text(&c.to_string(), tcy));
+                        }
+                        continue;
+                    }
+                }
+                let content = inline_text(&text, tcy);
+                if let EmphasisStyle::Class(n) = style {
+                    out.push_str(&format!("<span class=\"{}\">{content}</span>", n.as_str()));
+                } else if matches!(style, EmphasisStyle::Custom(_)) {
+                    let value = esc(&style.css_value());
+                    out.push_str(&format!("<span class=\"em-custom\" style=\"-epub-text-emphasis-style: {value}; -webkit-text-emphasis-style: {value}; text-emphasis-style: {value}; text-emphasis-position: over right;\">{content}</span>"));
+                } else {
+                    out.push_str(&format!("<span class=\"{}\">{content}</span>", style.css_class()));
+                }
+            }
             Seg::Ruby { base, reading } => {
                 let parts: Vec<&str> = reading.split(['・', ' ', '　', '.']).filter(|p| !p.is_empty()).collect();
                 let bc: Vec<char> = base.chars().collect();
@@ -131,89 +176,9 @@ fn xhtml(title: &str, body_class: &str, vertical: bool, body: &str, viewport: Op
     )
 }
 
-const CSS: &str = r#"@charset "UTF-8";
-/* Book style for Japanese reflowable EPUB, following the class names of the
-   電書協 EPUB 3 production guide (vrtl / hltr, start-Nem, font-1emNN, tcy, em-sesame…). */
-
-html, body, div, p, h1, h2, h3, h4, ruby, rt, span, img, svg {
-  margin: 0; padding: 0; border: 0; font-size: 100%; vertical-align: baseline;
-}
-html { -epub-line-break: strict; line-break: strict; -epub-word-break: normal; word-break: normal; }
-
-/* writing direction */
-.vrtl { -epub-writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; writing-mode: vertical-rl; }
-.hltr { -epub-writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; writing-mode: horizontal-tb; }
-
-body { font-family: serif-ja, serif; line-height: 1.75; text-align: justify; -epub-text-align-last: start; }
-.vrtl body { font-family: serif-ja-v, serif-ja, serif; }
-p { display: block; margin: 0; }
-.main { }
-
-/* headings */
-h1, h2, h3 { font-weight: bold; line-height: 1.5; }
-.vrtl h1, .vrtl h2, .vrtl h3 { font-family: serif-ja-v, serif-ja, serif; }
-.midashi-1 { font-size: 1.40em; margin-block-end: 2em; }
-.midashi-2 { font-size: 1.15em; margin-block-start: 1em; margin-block-end: 1em; }
-
-/* ruby, emphasis and tate-chu-yoko */
-ruby > rt { font-size: 0.5em; }
-.tcy { -epub-text-combine: horizontal; -webkit-text-combine: horizontal; text-combine-upright: all; }
-.upright { -epub-text-orientation: upright; -webkit-text-orientation: upright; text-orientation: upright; }
-.em-sesame { -epub-text-emphasis-style: filled sesame; -webkit-text-emphasis-style: filled sesame; text-emphasis-style: filled sesame; }
-.hltr .em-sesame { -epub-text-emphasis-style: filled dot; -webkit-text-emphasis-style: filled dot; text-emphasis-style: filled dot; }
-
-/* indents (start = top of the column in vertical text) */
-.start-1em { padding-block-start: 1em; }
-.start-2em { padding-block-start: 2em; }
-.start-3em { padding-block-start: 3em; }
-.start-4em { padding-block-start: 4em; }
-.vrtl .start-1em { -webkit-padding-before: 1em; }
-.vrtl .start-2em { -webkit-padding-before: 2em; }
-.vrtl .start-3em { -webkit-padding-before: 3em; }
-.vrtl .start-4em { -webkit-padding-before: 4em; }
-.start-5em { padding-block-start: 5em; } .start-6em { padding-block-start: 6em; } .start-7em { padding-block-start: 7em; }
-.start-8em { padding-block-start: 8em; } .start-9em { padding-block-start: 9em; } .start-10em { padding-block-start: 10em; }
-.vrtl .start-5em { -webkit-padding-before: 5em; } .vrtl .start-6em { -webkit-padding-before: 6em; } .vrtl .start-7em { -webkit-padding-before: 7em; }
-.vrtl .start-8em { -webkit-padding-before: 8em; } .vrtl .start-9em { -webkit-padding-before: 9em; } .vrtl .start-10em { -webkit-padding-before: 10em; }
-.h-indent-1em p { padding-inline-start: 1em; text-indent: -1em; }
-.align-start { text-align: start; }
-.align-center { text-align: center; }
-.align-end { text-align: end; }
-
-/* font sizes */
-.font-0em80 { font-size: 0.80em; }
-.font-0em90 { font-size: 0.90em; }
-.font-1em10 { font-size: 1.10em; }
-.font-1em20 { font-size: 1.20em; }
-.font-1em40 { font-size: 1.40em; }
-.gfont { font-family: sans-serif-ja, sans-serif; }
-.bold { font-weight: bold; }
-
-/* links in the table of contents */
-a { color: inherit; text-decoration: none; }
-.em-line { text-decoration: underline; }
-
-/* picture pages */
-.p-cover .main, .p-image .main { margin: 0; padding: 0; height: 100%; }
-.p-cover svg, .p-image svg { width: 100%; height: 100%; }
-img.fit { width: 100%; height: 100%; object-fit: contain; }
-.p-image p { text-indent: 0; }
-
-/* title page (扉) */
-.p-titlepage .main { padding-block-start: 3em; }
-.p-titlepage .book-title { font-size: 1.6em; font-weight: bold; margin-block-end: 2em; }
-.p-titlepage .author { font-size: 1.2em; padding-block-start: 6em; }
-.p-titlepage .label { padding-block-start: 3em; font-size: 0.9em; }
-
-/* notice and credits */
-.p-caution .main { font-size: 0.9em; }
-
-/* colophon (奥付), as the example books lay it out */
-.p-colophon .main { padding-block-start: 2em; }
-.colophon-title, .p-colophon .book-title { font-size: 1.2em; font-weight: bold; margin-block-end: 1em; }
-.p-colophon .author, .p-colophon .label, .p-colophon .release-date, .p-colophon .copyright { margin-block-end: 0.5em; }
-.p-colophon .original-books, .p-colophon .publisher-data { margin-block-start: 1em; font-size: 0.9em; }
-"#;
+/// The stylesheet that comes with Utsushi (also in the source as `book-style.css`): every
+/// book is written with it unless the book names its own stylesheet file.
+pub const BASE_CSS: &str = include_str!("book-style.css");
 
 /// A paragraph as the person chose to write its indent, ruby and emphasis: (class, text).
 pub fn paragraph(info: &BookInfo, text: &str) -> (&'static str, String) {
@@ -236,7 +201,8 @@ pub fn strip_marks(info: &BookInfo, text: &str) -> String {
         a.ruby.clear();
     }
     if !info.keep_emphasis {
-        a.emph.clear();
+        // style classes are the person's own styling, not emphasis marks: they stay
+        a.emph.retain(|e| e.style.is_class());
     }
     a.render()
 }
@@ -258,8 +224,20 @@ fn extra_metadata_xml(info: &BookInfo) -> String {
     meta
 }
 
+/// The stylesheet the book uses: its own file when it names one that can be read, else the
+/// one that comes with Utsushi.
+pub fn base_stylesheet(info: &BookInfo) -> Result<String, String> {
+    if info.stylesheet.trim().is_empty() {
+        return Ok(BASE_CSS.to_string());
+    }
+    std::fs::read_to_string(info.stylesheet.trim()).map_err(|e| format!("{}: {e}", info.stylesheet.trim()))
+}
+
 fn css(info: &BookInfo) -> String {
-    let mut s = CSS.to_string();
+    let mut s = match base_stylesheet(info) {
+        Ok(s) => s,
+        Err(e) => format!("/* the book's stylesheet could not be read ({e}): Utsushi's own is used */\n{BASE_CSS}"),
+    };
     s.push_str(&format!("\n/* chosen in Utsushi */\nbody {{ line-height: {:.2}; }}\np.indent {{ text-indent: 1em; }}\n", info.line_height.clamp(1.2, 2.5)));
     if info.para_spacing == ParaSpacing::Small {
         s.push_str("p + p { margin-block-start: 0.5em; -webkit-margin-before: 0.5em; }\n");
@@ -274,42 +252,76 @@ fn css(info: &BookInfo) -> String {
     s
 }
 
+/// A box of a page as a picture of its ink alone (dark ink, see-through paper), trimmed to
+/// the ink, as PNG with its width and height in page pixels.
+/// `img` is the page as it goes into the book (`load_picture`, possibly cropped).
+pub fn line_picture(img: &RgbImage, page: &Page, b: &BBox) -> Option<(Vec<u8>, f32, f32)> {
+    let crop = page.crop.unwrap_or(BBox::new(0.0, 0.0, 1.0, 1.0));
+    let (pw, _) = page.size.map(|(w, h)| (w as f32, h as f32)).unwrap_or((img.width() as f32 / crop.w().max(0.01), img.height() as f32 / crop.h().max(0.01)));
+    // pixels of the whole page, and where the picture starts on it
+    let full_w = img.width() as f32 / crop.w().max(0.01);
+    let full_h = img.height() as f32 / crop.h().max(0.01);
+    let scale = full_w / pw.max(1.0);
+    let (ox, oy) = (crop.x0 * full_w, crop.y0 * full_h);
+    let x0 = ((b.x0 * scale - ox).floor().max(0.0) as u32).min(img.width().saturating_sub(1));
+    let y0 = ((b.y0 * scale - oy).floor().max(0.0) as u32).min(img.height().saturating_sub(1));
+    let x1 = ((b.x1 * scale - ox).ceil().max(0.0) as u32).min(img.width());
+    let y1 = ((b.y1 * scale - oy).ceil().max(0.0) as u32).min(img.height());
+    if x1 <= x0 + 1 || y1 <= y0 + 1 {
+        return None;
+    }
+    let part = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
+    let mut lum: Vec<u8> = part.pixels().map(|p| ((p.0[0] as u32 * 3 + p.0[1] as u32 * 6 + p.0[2] as u32) / 10) as u8).collect();
+    let mut sorted = lum.clone();
+    sorted.sort_unstable();
+    let paper = sorted[sorted.len() * 9 / 10] as f32;
+    let ink = (sorted[sorted.len() / 50] as f32).min(paper - 30.0);
+    for l in lum.iter_mut() {
+        *l = (((paper - *l as f32) / (paper - ink).max(1.0)).clamp(0.0, 1.0) * 255.0) as u8;
+    }
+    let (w, h) = part.dimensions();
+    // trim the clear paper around the ink, keeping a pixel of room
+    let inked = |x: u32, y: u32| lum[(y * w + x) as usize] > 60;
+    let xs: Vec<u32> = (0..w).filter(|&x| (0..h).any(|y| inked(x, y))).collect();
+    let ys: Vec<u32> = (0..h).filter(|&y| (0..w).any(|x| inked(x, y))).collect();
+    let (tx0, tx1) = (xs.first().copied().unwrap_or(0).saturating_sub(1), (xs.last().copied().unwrap_or(w - 1) + 2).min(w));
+    let (ty0, ty1) = (ys.first().copied().unwrap_or(0).saturating_sub(1), (ys.last().copied().unwrap_or(h - 1) + 2).min(h));
+    let (tw, th) = (tx1 - tx0, ty1 - ty0);
+    let rgba = image::RgbaImage::from_fn(tw, th, |x, y| image::Rgba([0, 0, 0, lum[((y + ty0) * w + x + tx0) as usize]]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    rgba.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some((out.into_inner(), tw as f32 / scale, th as f32 / scale))
+}
+
+/// A picture file the person chose for a box, ready for the book: its bytes, its file
+/// extension and its width ÷ height (None for SVG). Formats EPUB readers know (PNG, JPEG, GIF,
+/// WebP, SVG) are kept as they are; others become PNG.
+pub fn chosen_picture(path: &str) -> Result<(Vec<u8>, &'static str, Option<f32>), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if path.to_lowercase().ends_with(".svg") {
+        return Ok((bytes, "svg", None));
+    }
+    let fmt = image::guess_format(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    let img = image::load_from_memory_with_format(&bytes, fmt).map_err(|e| format!("{path}: {e}"))?;
+    let ratio = Some(img.width() as f32 / img.height().max(1) as f32);
+    let ext = match fmt {
+        image::ImageFormat::Png => "png",
+        image::ImageFormat::Jpeg => "jpg",
+        image::ImageFormat::Gif => "gif",
+        image::ImageFormat::WebP => "webp",
+        _ => {
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.to_rgba8().write_to(&mut out, image::ImageFormat::Png).map_err(|e| format!("{path}: {e}"))?;
+            return Ok((out.into_inner(), "png", ratio));
+        }
+    };
+    Ok((bytes, ext, ratio))
+}
+
 fn svg_page(img: &str, w: u32, h: u32) -> String {
     format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"100%\" height=\"100%\" viewBox=\"0 0 {w} {h}\">\n<image width=\"{w}\" height=\"{h}\" xlink:href=\"../image/{img}\"/>\n</svg>\n"
     )
-}
-
-fn jpeg(img: &RgbImage, max_side: u32, quality: u8) -> Result<(Vec<u8>, u32, u32)> {
-    let (w, h) = img.dimensions();
-    let s = (max_side as f32 / w.max(h) as f32).min(1.0);
-    let small;
-    let img = if s < 1.0 {
-        small = image::imageops::resize(img, (w as f32 * s) as u32, (h as f32 * s) as u32, image::imageops::FilterType::Lanczos3);
-        &small
-    } else {
-        img
-    };
-    let mut buf = vec![];
-    if quality == 0 {
-        // lossless: PNG, every pixel as scanned
-        use image::ImageEncoder;
-        let enc = image::codecs::png::PngEncoder::new_with_quality(&mut buf, image::codecs::png::CompressionType::Best, image::codecs::png::FilterType::Adaptive);
-        enc.write_image(img.as_raw(), img.width(), img.height(), image::ExtendedColorType::Rgb8)?;
-    } else {
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(40, 100));
-        enc.encode_image(img)?;
-    }
-    Ok((buf, img.width(), img.height()))
-}
-
-/// The quality given to the picture encoder: 0 asks for lossless PNG.
-fn pic_quality(info: &BookInfo) -> u8 {
-    if info.lossless_images {
-        0
-    } else {
-        info.image_quality
-    }
 }
 
 fn new_uuid() -> String {
@@ -341,15 +353,14 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     let info = &pr.info;
     // every picture of a page goes through here: JPEG (or PNG when lossless), or JPEG XL
     let transcoded = std::cell::Cell::new(0usize);
-    let encode = |i: usize| -> Result<(Vec<u8>, u32, u32)> {
-        if info.jxl_images {
-            let (b, w, h, how) = crate::jxl::page_to_jxl(&pr.pages[i], &|| load(i), info.lossless_images, info.image_quality, info.image_max)?;
-            if how == crate::jxl::JxlHow::JpegTranscoded {
-                transcoded.set(transcoded.get() + 1);
-            }
-            return Ok((b, w, h));
+    // every page picture in the book's chosen format; `name` ends in .jpg and gets the real one
+    let encode = |i: usize, name: &str| -> Result<(Vec<u8>, u32, u32, String)> {
+        let e = crate::pictures::encode_page(info, &pr.pages[i], &|| load(i))?;
+        if e.kept {
+            transcoded.set(transcoded.get() + 1);
         }
-        jpeg(&load(i)?, info.image_max, pic_quality(info))
+        let name = format!("{}.{}", name.strip_suffix(".jpg").unwrap_or(name), e.ext);
+        Ok((e.bytes, e.w, e.h, name))
     };
     let v = info.vertical;
     let title = if info.title.trim().is_empty() { "無題".to_string() } else { info.title.trim().to_string() };
@@ -360,18 +371,18 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     let spread = |i: usize| if !v { "" } else if i % 2 == 0 { "page-spread-right" } else { "page-spread-left" };
 
     // cover
-    let mut cover_name = None;
+    let mut cover_name: Option<String> = None;
     if let Some(ci) = book.cover {
         progress("Preparing the cover".into());
-        let (bytes, w, h) = encode(ci)?;
-        images.push(("cover.jpg".into(), bytes));
-        cover_name = Some("cover.jpg");
-        docs.push(Doc { id: "p-cover".into(), href: "xhtml/p-cover.xhtml".into(), body: xhtml(&title, "p-cover", v, &svg_page("cover.jpg", w, h), Some((w, h))), props: FIXED_CENTER });
+        let (bytes, w, h, name) = encode(ci, "cover.jpg")?;
+        images.push((name.clone(), bytes));
+        docs.push(Doc { id: "p-cover".into(), href: "xhtml/p-cover.xhtml".into(), body: xhtml(&title, "p-cover", v, &svg_page(&name, w, h), Some((w, h))), props: FIXED_CENTER });
+        cover_name = Some(name);
         nav.push(("表紙".into(), "xhtml/p-cover.xhtml".into()));
     }
     // a page that is only a picture of a scanned page
     let picture = |images: &mut Vec<(String, Vec<u8>)>, page: usize, id: String, name: String, title_attr: Option<(&str, &str)>, props: &'static str| -> Result<Doc> {
-        let (bytes, w, h) = encode(page)?;
+        let (bytes, w, h, name) = encode(page, &name)?;
         images.push((name.clone(), bytes));
         let mut body = xhtml(&title, "p-image", v, &svg_page(&name, w, h), Some((w, h)));
         if let Some((anchor, t)) = title_attr {
@@ -412,6 +423,7 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     let mut text_n = 0;
     let mut toc_n = 0;
     let mut pic_n = 0;
+    let mut line_pic_n = 0;
     let mut opener_n = 0;
     // credits and notes before the story: kept line by line, as on the page
     if !book.front_text.is_empty() {
@@ -492,12 +504,63 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
                     }
                     chapter_docs.push(d);
                 }
+                Block::LinePicture { page, bbox, em, alt, indent, file, size } => {
+                    line_pic_n += 1;
+                    let scan = load(*page).ok().and_then(|img| line_picture(&img, &pr.pages[*page], bbox));
+                    let chosen = file.as_ref().and_then(|f| match chosen_picture(f) {
+                        Ok(c) => Some(c),
+                        Err(e) => {
+                            progress(format!("Couldn't use the chosen picture ({e}); the scan's picture is used"));
+                            None
+                        }
+                    });
+                    let pic = match chosen {
+                        // the person's picture, fitted into the size of the ink (or the box) on the page
+                        Some((bytes, ext, ratio)) => {
+                            let (bw, bh) = scan.as_ref().map(|s| (s.1, s.2)).unwrap_or((bbox.w(), bbox.h()));
+                            let (w, h) = match ratio {
+                                Some(r) if r > 0.0 => {
+                                    if r > bw / bh.max(0.01) {
+                                        (bw, bw / r)
+                                    } else {
+                                        (bh * r, bh)
+                                    }
+                                }
+                                _ => (bw, bh),
+                            };
+                            Some((bytes, ext, w, h))
+                        }
+                        None => scan.map(|(b, w, h)| (b, "png", w, h)),
+                    };
+                    match pic {
+                        Some((bytes, ext, pw, ph)) => {
+                            let name = format!("line-{:03}.{ext}", line_pic_n);
+                            images.push((name.clone(), bytes));
+                            let (wem, hem) = (pw / em, ph / em);
+                            let (class, style) = match size {
+                                PictureSize::Box => ("line-picture", format!(" style=\"width: {wem:.2}em; height: {hem:.2}em;\"")),
+                                PictureSize::Em(n) => {
+                                    let k = n.max(0.1) / wem.max(hem).max(0.01);
+                                    ("line-picture", format!(" style=\"width: {:.2}em; height: {:.2}em;\"", wem * k, hem * k))
+                                }
+                                PictureSize::Own => ("line-picture own-size", String::new()),
+                            };
+                            let img = format!("<img class=\"{class}\" src=\"../image/{name}\" alt=\"{}\"{style}/>", esc(alt));
+                            if *indent > 0 {
+                                body.push_str(&format!("<div class=\"start-{}em\">\n<p>{img}</p>\n</div>\n", (*indent).clamp(1, 10)));
+                            } else {
+                                body.push_str(&format!("<p class=\"line-picture\">{img}</p>\n"));
+                            }
+                        }
+                        // the scan can't be read: the text stands in for the picture
+                        None => body.push_str(&format!("<p class=\"line-picture\">{}</p>\n", inline(alt, tcy))),
+                    }
+                }
                 Block::Image { page } => {
                     flush_text(&mut body, &mut text_n, &mut chapter_docs);
                     pic_n += 1;
                     progress(format!("Adding picture {pic_n}"));
-                    let name = format!("i-{:03}.jpg", pic_n);
-                    let (bytes, w, h) = encode(*page)?;
+                    let (bytes, w, h, name) = encode(*page, &format!("i-{:03}.jpg", pic_n))?;
                     images.push((name.clone(), bytes));
                     let id = format!("p-image-{:03}", pic_n);
                     let props = if w > h { FIXED_CENTER } else { "rendition:layout-pre-paginated" };
@@ -635,29 +698,20 @@ pub fn write(pr: &Project, book: &Book, out: &Path, load: &dyn Fn(usize) -> Resu
     if cover_name.is_some() {
         meta.push_str("<meta name=\"cover\" content=\"cover\"/>\n");
     }
-    // PNG (lossless) and JPEG XL pictures: give them their own file name everywhere
-    let ext = if info.jxl_images { Some(".jxl") } else if info.lossless_images { Some(".png") } else { None };
-    if let Some(ext) = ext {
-        for (name, _) in images.iter_mut() {
-            *name = name.replace(".jpg", ext);
-        }
-        for d in docs.iter_mut() {
-            if d.body.contains("../image/") {
-                d.body = d.body.replace(".jpg\"/>", &format!("{ext}\"/>"));
-            }
-        }
-    }
     let mut manifest = String::from("<!-- navigation -->\n<item media-type=\"application/xhtml+xml\" id=\"toc\" href=\"navigation-documents.xhtml\" properties=\"nav\"/>\n<item media-type=\"application/x-dtbncx+xml\" id=\"ncx\" href=\"toc.ncx\"/>\n\n<!-- style -->\n<item media-type=\"text/css\" id=\"book-style\" href=\"style/book-style.css\"/>\n\n<!-- image -->\n");
     for (name, _) in &images {
-        let id = name.trim_end_matches(".jpg").trim_end_matches(".png").trim_end_matches(".jxl");
+        let id = name.rsplit_once('.').map(|(a, _)| a).unwrap_or(name);
         let props = if id == "cover" { " properties=\"cover-image\"" } else { "" };
-        manifest.push_str(&format!("<item media-type=\"{}\" id=\"{id}\" href=\"image/{name}\"{props}/>\n", if name.ends_with(".png") {
-            "image/png"
-        } else if name.ends_with(".jxl") {
-            "image/jxl"
-        } else {
-            "image/jpeg"
-        }));
+        let kind = match name.rsplit_once('.').map(|(_, e)| e).unwrap_or("") {
+            "png" => "image/png",
+            "jxl" => "image/jxl",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "avif" => "image/avif",
+            "svg" => "image/svg+xml",
+            _ => "image/jpeg",
+        };
+        manifest.push_str(&format!("<item media-type=\"{kind}\" id=\"{id}\" href=\"image/{name}\"{props}/>\n"));
     }
     manifest.push_str("\n<!-- xhtml -->\n");
     for d in &docs {
@@ -745,6 +799,7 @@ pub fn html(pr: &Project, book: &Book) -> String {
                 }
                 Block::Blank => body.push_str("<p><br/></p>\n"),
                 Block::Image { page } | Block::Opener { page } => body.push_str(&format!("<p class=\"picture\">［挿絵　p.{}］</p>\n", page + 1)),
+                Block::LinePicture { alt, .. } => body.push_str(&format!("<p class=\"line-picture\">{}</p>\n", esc(alt))),
             }
         }
         body.push_str("</section>\n");
@@ -781,7 +836,13 @@ mod tests {
         assert_eq!(inline("本当?", true), "本当<span class=\"upright\">？</span>");
         assert_eq!(inline("本当？", true), "本当<span class=\"upright\">？</span>");
         assert_eq!(inline("What?", true), "What<span class=\"upright\">？</span>");
-        assert_eq!(inline("本当?", false), "本当?");
+        assert_eq!(inline("そう…!", true), "そう…<span class=\"upright\">！</span>");
+        assert_eq!(inline("えっ！？", true), "えっ<span class=\"tcy\">!?</span>");
+        assert_eq!(inline("えっ《《#apart｜！？》》", true), "えっ<span class=\"upright\">！</span><span class=\"upright\">？</span>");
+        assert_eq!(inline("は《《#ellipsis｜…》》《《#ellipsis-c｜…》》風", true), "は<span class=\"ellipsis\">…</span><span class=\"ellipsis-c\">…</span>風");
+        assert_eq!(inline("え!!!", true), "え<span class=\"upright\">！</span><span class=\"upright\">！</span><span class=\"upright\">！</span>");
+        assert_eq!(inline("えっ!?　Hello!", false), "えっ！？　Hello!");
+        assert_eq!(inline("本当?", false), "本当？");
         assert!(css(&BookInfo::default()).contains("text-orientation: upright"));
         assert_eq!(civil(0), (1970, 1, 1));
         assert_eq!(meta_text("15"), "１５");
@@ -794,6 +855,23 @@ mod tests {
         assert_eq!(paragraph(&info, "　雨"), (" class=\"indent\"", "雨".to_string()));
         info.keep_ruby = false;
         assert_eq!(paragraph(&info, "「｜鼓膜《こまく》」"), ("", "「鼓膜」".to_string()));
+    }
+
+    #[test]
+    fn every_emphasis_shape_reaches_xhtml_and_the_book_stylesheet() {
+        let style = css(&BookInfo::default());
+        for mark in EmphasisStyle::STANDARD {
+            let x = inline(&emphasis_markup("強調", mark), true);
+            assert!(x.contains(&format!("class=\"{}\"", mark.css_class())), "{x}");
+            if mark != EmphasisStyle::Auto {
+                assert!(style.contains(&format!(".{} {{", mark.css_class())), "missing CSS for {}", mark.css_class());
+                assert!(style.contains(&format!("text-emphasis-style: {};", mark.css_value())));
+            }
+        }
+        let custom = inline(&emphasis_markup("強調", EmphasisStyle::Custom('※')), true);
+        assert!(custom.contains("class=\"em-custom\""), "{custom}");
+        assert!(custom.contains("text-emphasis-style: &quot;※&quot;"), "{custom}");
+        assert_eq!(inline("《《旧い傍点》》", true), "<span class=\"em-sesame\">旧い傍点</span>");
     }
 
     #[test]
@@ -814,6 +892,105 @@ mod tests {
         assert!(html.contains("それは…彼は───走った。本当<span class=\"upright\">？</span>"), "{html}");
         assert!(!html.contains("それは……"), "{html}");
         assert!(!html.contains("────"), "{html}");
+    }
+
+    #[test]
+    fn a_box_shown_as_its_picture_reaches_the_epub() {
+        let mut pr = crate::sample::sample_project();
+        // the sample's last body line stands in for an ornament such as ✽
+        let id = pr.pages[0].lines.iter().rev().find(|l| l.kind == LineKind::Body).unwrap().id;
+        let l = pr.pages[0].lines.iter_mut().find(|l| l.id == id).unwrap();
+        l.as_picture = true;
+        let alt = plain_text(&l.text);
+        let book = crate::structure::build(&pr);
+        assert!(book.chapters.iter().flat_map(|c| &c.blocks).any(|b| matches!(b, crate::structure::Block::LinePicture { .. })));
+        let out = std::env::temp_dir().join(format!("utsushi-linepic-{}.epub", std::process::id()));
+        let load = |i: usize| crate::sources::load_picture(&pr.pages[i], 300);
+        write(&pr, &book, &out, &load, &|_| {}).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let names: Vec<String> = (0..z.len()).map(|i| z.by_index(i).unwrap().name().to_string()).collect();
+        assert!(names.iter().any(|n| n.ends_with("image/line-001.png")), "{names:?}");
+        let mut found = false;
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            if f.name().ends_with(".xhtml") {
+                let mut t = String::new();
+                std::io::Read::read_to_string(&mut f, &mut t).unwrap();
+                if t.contains("src=\"../image/line-001.png\"") {
+                    found = true;
+                    assert!(t.contains(&format!("alt=\"{}\"", esc(alt.trim()))));
+                    // the picture's own text is not repeated as text
+                    assert!(!t.contains(&format!(">{}<", esc(alt.trim()))));
+                }
+            }
+        }
+        assert!(found);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn a_chosen_picture_replaces_the_box_in_the_epub() {
+        let mut pr = crate::sample::sample_project();
+        // a wide WebP-free BMP the person chose: becomes PNG, kept at its proportions
+        let pic = std::env::temp_dir().join(format!("utsushi-chosen-{}.bmp", std::process::id()));
+        image::RgbImage::from_pixel(40, 20, image::Rgb([200, 30, 30])).save(&pic).unwrap();
+        let id = pr.pages[0].lines.iter().rev().find(|l| l.kind == LineKind::Body).unwrap().id;
+        let l = pr.pages[0].lines.iter_mut().find(|l| l.id == id).unwrap();
+        l.picture_file = Some(pic.to_string_lossy().into_owned());
+        assert!(l.shows_picture());
+        let book = crate::structure::build(&pr);
+        let out = std::env::temp_dir().join(format!("utsushi-chosenpic-{}.epub", std::process::id()));
+        let load = |i: usize| crate::sources::load_picture(&pr.pages[i], 300);
+        write(&pr, &book, &out, &load, &|_| {}).unwrap();
+        let mut z = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut bytes = vec![];
+        std::io::Read::read_to_end(&mut z.by_name("item/image/line-001.png").unwrap(), &mut bytes).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (40, 20));
+        assert_eq!(img.get_pixel(5, 5).0, [200, 30, 30]);
+        let mut t = String::new();
+        for i in 0..z.len() {
+            let mut f = z.by_index(i).unwrap();
+            if f.name().ends_with(".xhtml") {
+                std::io::Read::read_to_string(&mut f, &mut t).unwrap();
+            }
+        }
+        // twice as wide as high, like the chosen picture
+        let at = t.find("line-001.png").unwrap();
+        let style = &t[at..at + 200];
+        let num = |key: &str| -> f32 { let i = style.find(key).unwrap() + key.len(); style[i..].split("em").next().unwrap().trim().parse().unwrap() };
+        let (w, h) = (num("width:"), num("height:"));
+        assert!((w / h - 2.0).abs() < 0.05, "{style}");
+        // a JPEG the person chose stays a JPEG even when the book's pictures are JPEG XL, and
+        // can be given its own size instead of the box's
+        let jpg = std::env::temp_dir().join(format!("utsushi-chosen-{}.jpg", std::process::id()));
+        image::RgbImage::from_pixel(30, 30, image::Rgb([20, 20, 20])).save(&jpg).unwrap();
+        let mut pr2 = pr.clone();
+        pr2.info.jxl_images = true;
+        let l = pr2.pages[0].lines.iter_mut().find(|l| l.id == id).unwrap();
+        l.picture_file = Some(jpg.to_string_lossy().into_owned());
+        l.picture_size = PictureSize::Em(3.0);
+        let book2 = crate::structure::build(&pr2);
+        let out2 = std::env::temp_dir().join(format!("utsushi-chosenjpg-{}.epub", std::process::id()));
+        let load2 = |i: usize| crate::sources::load_picture(&pr2.pages[i], 300);
+        write(&pr2, &book2, &out2, &load2, &|_| {}).unwrap();
+        let mut z2 = zip::ZipArchive::new(std::fs::File::open(&out2).unwrap()).unwrap();
+        let mut b2 = vec![];
+        std::io::Read::read_to_end(&mut z2.by_name("item/image/line-001.jpg").unwrap(), &mut b2).unwrap();
+        assert!(b2.starts_with(&[0xFF, 0xD8]), "still the JPEG file");
+        let mut t2 = String::new();
+        for i in 0..z2.len() {
+            let mut f = z2.by_index(i).unwrap();
+            if f.name().ends_with(".xhtml") || f.name().ends_with(".opf") {
+                std::io::Read::read_to_string(&mut f, &mut t2).unwrap();
+            }
+        }
+        assert!(t2.contains("line-001.jpg\" alt=") && t2.contains("width: 3.00em; height: 3.00em;"), "{}", &t2[t2.find("line-001").unwrap()..][..120]);
+        assert!(t2.contains("media-type=\"image/jpeg\" id=\"line-001\""));
+        let _ = std::fs::remove_file(&out2);
+        let _ = std::fs::remove_file(&jpg);
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&pic);
     }
 
     #[test]

@@ -1,0 +1,97 @@
+@charset "UTF-8";
+/* Book style for Japanese reflowable EPUB, following the class names of the
+   電書協 EPUB 3 production guide (vrtl / hltr, start-Nem, font-1emNN, tcy, em-sesame…). */
+
+html, body, div, p, h1, h2, h3, h4, ruby, rt, span, img, svg {
+  margin: 0; padding: 0; border: 0; font-size: 100%; vertical-align: baseline;
+}
+html { -epub-line-break: strict; line-break: strict; -epub-word-break: normal; word-break: normal; }
+
+/* writing direction */
+.vrtl { -epub-writing-mode: vertical-rl; -webkit-writing-mode: vertical-rl; writing-mode: vertical-rl; }
+.hltr { -epub-writing-mode: horizontal-tb; -webkit-writing-mode: horizontal-tb; writing-mode: horizontal-tb; }
+
+body { font-family: serif-ja, serif; line-height: 1.75; text-align: justify; -epub-text-align-last: start; }
+.vrtl body { font-family: serif-ja-v, serif-ja, serif; }
+p { display: block; margin: 0; }
+.main { }
+
+/* headings */
+h1, h2, h3 { font-weight: bold; line-height: 1.5; }
+.vrtl h1, .vrtl h2, .vrtl h3 { font-family: serif-ja-v, serif-ja, serif; }
+.midashi-1 { font-size: 1.40em; margin-block-end: 2em; }
+.midashi-2 { font-size: 1.15em; margin-block-start: 1em; margin-block-end: 1em; }
+
+/* ruby, emphasis and tate-chu-yoko */
+ruby > rt { font-size: 0.5em; }
+.tcy { -epub-text-combine: horizontal; -webkit-text-combine: horizontal; text-combine-upright: all; }
+.upright { -epub-text-orientation: upright; -webkit-text-orientation: upright; text-orientation: upright; }
+.em-sesame { -epub-text-emphasis-style: filled sesame; -webkit-text-emphasis-style: filled sesame; text-emphasis-style: filled sesame; }
+.hltr .em-sesame { -epub-text-emphasis-style: filled dot; -webkit-text-emphasis-style: filled dot; text-emphasis-style: filled dot; }
+.em-filled-dot { -epub-text-emphasis-style: filled dot; -webkit-text-emphasis-style: filled dot; text-emphasis-style: filled dot; }
+.em-open-dot { -epub-text-emphasis-style: open dot; -webkit-text-emphasis-style: open dot; text-emphasis-style: open dot; }
+.em-filled-circle { -epub-text-emphasis-style: filled circle; -webkit-text-emphasis-style: filled circle; text-emphasis-style: filled circle; }
+.em-open-circle { -epub-text-emphasis-style: open circle; -webkit-text-emphasis-style: open circle; text-emphasis-style: open circle; }
+.em-filled-double-circle { -epub-text-emphasis-style: filled double-circle; -webkit-text-emphasis-style: filled double-circle; text-emphasis-style: filled double-circle; }
+.em-open-double-circle { -epub-text-emphasis-style: open double-circle; -webkit-text-emphasis-style: open double-circle; text-emphasis-style: open double-circle; }
+.em-filled-triangle { -epub-text-emphasis-style: filled triangle; -webkit-text-emphasis-style: filled triangle; text-emphasis-style: filled triangle; }
+.em-open-triangle { -epub-text-emphasis-style: open triangle; -webkit-text-emphasis-style: open triangle; text-emphasis-style: open triangle; }
+.em-filled-sesame { -epub-text-emphasis-style: filled sesame; -webkit-text-emphasis-style: filled sesame; text-emphasis-style: filled sesame; }
+.em-open-sesame { -epub-text-emphasis-style: open sesame; -webkit-text-emphasis-style: open sesame; text-emphasis-style: open sesame; }
+
+/* indents (start = top of the column in vertical text) */
+.start-1em { padding-block-start: 1em; }
+.start-2em { padding-block-start: 2em; }
+.start-3em { padding-block-start: 3em; }
+.start-4em { padding-block-start: 4em; }
+.vrtl .start-1em { -webkit-padding-before: 1em; }
+.vrtl .start-2em { -webkit-padding-before: 2em; }
+.vrtl .start-3em { -webkit-padding-before: 3em; }
+.vrtl .start-4em { -webkit-padding-before: 4em; }
+.start-5em { padding-block-start: 5em; } .start-6em { padding-block-start: 6em; } .start-7em { padding-block-start: 7em; }
+.start-8em { padding-block-start: 8em; } .start-9em { padding-block-start: 9em; } .start-10em { padding-block-start: 10em; }
+.vrtl .start-5em { -webkit-padding-before: 5em; } .vrtl .start-6em { -webkit-padding-before: 6em; } .vrtl .start-7em { -webkit-padding-before: 7em; }
+.vrtl .start-8em { -webkit-padding-before: 8em; } .vrtl .start-9em { -webkit-padding-before: 9em; } .vrtl .start-10em { -webkit-padding-before: 10em; }
+.h-indent-1em p { padding-inline-start: 1em; text-indent: -1em; }
+.align-start { text-align: start; }
+.align-center { text-align: center; }
+.align-end { text-align: end; }
+
+/* font sizes */
+.font-0em80 { font-size: 0.80em; }
+.font-0em90 { font-size: 0.90em; }
+.font-1em10 { font-size: 1.10em; }
+.font-1em20 { font-size: 1.20em; }
+.font-1em40 { font-size: 1.40em; }
+.gfont { font-family: sans-serif-ja, sans-serif; }
+.bold { font-weight: bold; }
+
+/* links in the table of contents */
+a { color: inherit; text-decoration: none; }
+.em-line { text-decoration: underline; }
+
+/* picture pages */
+.p-cover .main, .p-image .main { margin: 0; padding: 0; height: 100%; }
+.p-cover svg, .p-image svg { width: 100%; height: 100%; }
+img.fit { width: 100%; height: 100%; object-fit: contain; }
+.p-image p { text-indent: 0; }
+
+/* title page (扉) */
+.p-titlepage .main { padding-block-start: 3em; }
+.p-titlepage .book-title { font-size: 1.6em; font-weight: bold; margin-block-end: 2em; }
+.p-titlepage .author { font-size: 1.2em; padding-block-start: 6em; }
+.p-titlepage .label { padding-block-start: 3em; font-size: 0.9em; }
+
+/* notice and credits */
+.p-caution .main { font-size: 0.9em; }
+
+/* colophon (奥付), as the example books lay it out */
+.p-colophon .main { padding-block-start: 2em; }
+.colophon-title, .p-colophon .book-title { font-size: 1.2em; font-weight: bold; margin-block-end: 1em; }
+.p-colophon .author, .p-colophon .label, .p-colophon .release-date, .p-colophon .copyright { margin-block-end: 0.5em; }
+.p-colophon .original-books, .p-colophon .publisher-data { margin-block-start: 1em; font-size: 0.9em; }
+
+/* boxes shown as pictures in the text (✽, logos…) */
+p.line-picture { text-indent: 0; text-align: center; }
+img.line-picture { vertical-align: middle; }
+img.line-picture.own-size { max-width: 100%; max-height: 100%; }

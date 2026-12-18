@@ -6,7 +6,6 @@ use anyhow::{anyhow, Context, Result};
 use image::RgbImage;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "avif", "jxl", "tif", "tiff", "bmp", "gif", "heic", "heif", "jp2", "pnm", "pgm", "ppm"];
 pub const ALL_EXT: &[&str] = &["png", "jpg", "jpeg", "jpe", "webp", "avif", "jxl", "tif", "tiff", "bmp", "gif", "heic", "heif", "jp2", "pnm", "pgm", "ppm", "zip", "cbz", "pdf"];
@@ -108,7 +107,7 @@ fn import_one(p: &Path, out: &mut Vec<PageSource>) -> Result<()> {
 }
 
 pub fn pdf_page_count(p: &Path) -> Result<u32> {
-    let out = Command::new("pdfinfo").arg(p).output().context("pdfinfo (Poppler) is needed to open PDF files")?;
+    let out = crate::paths::command("pdfinfo").arg(p).output().context("pdfinfo (Poppler) is needed to open PDF files")?;
     let s = String::from_utf8_lossy(&out.stdout);
     s.lines()
         .find_map(|l| l.strip_prefix("Pages:").and_then(|v| v.trim().parse().ok()))
@@ -116,10 +115,7 @@ pub fn pdf_page_count(p: &Path) -> Result<u32> {
 }
 
 pub fn cache_dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or_else(std::env::temp_dir);
-    let d = base.join("utsushi");
-    let _ = std::fs::create_dir_all(&d);
-    d
+    crate::paths::cache_dir()
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -150,7 +146,7 @@ pub fn decode(bytes: &[u8]) -> Result<image::DynamicImage> {
 /// Last resort for formats the built-in decoders don't read (HEIC, JPEG 2000…).
 fn decode_with_magick(bytes: &[u8]) -> Result<image::DynamicImage> {
     use std::io::Write;
-    let mut child = Command::new("magick").args(["-", "png:-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
+    let mut child = crate::paths::command("magick").args(["-", "png:-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()?;
     let mut stdin = child.stdin.take().unwrap();
     let data = bytes.to_vec();
     let t = std::thread::spawn(move || {
@@ -174,7 +170,7 @@ pub fn load_page(src: &PageSource, pdf_dpi: u32) -> Result<RgbImage> {
             decode(&buf)?
         }
         PageSource::Pdf { file, page } => {
-            let key = format!("{}#{}#{}#{:?}", file.display(), page, pdf_dpi, std::fs::metadata(file).and_then(|m| m.modified()).ok());
+            let key = format!("{}#{}#{}#{:?}{}", file.display(), page, pdf_dpi, std::fs::metadata(file).and_then(|m| m.modified()).ok(), pdf_size_key(file, *page, pdf_dpi));
             let out = cache_dir().join(format!("pdf-{:016x}.png", hash_str(&key)));
             if !out.exists() {
                 render_pdf_page(file, *page, pdf_dpi, &out)?;
@@ -190,9 +186,16 @@ pub fn load_page(src: &PageSource, pdf_dpi: u32) -> Result<RgbImage> {
     Ok(img.to_rgb8())
 }
 
-/// A page as it goes into the book as a picture: cropped when the person cropped it.
+/// Read a page as an RGB picture, turned straight by the page's angle (degrees).
+pub fn load_page_turned(src: &PageSource, pdf_dpi: u32, angle: f32) -> Result<RgbImage> {
+    let img = load_page(src, pdf_dpi)?;
+    Ok(if angle.abs() >= crate::skew::MIN_ANGLE { crate::skew::rotate(&img, angle) } else { img })
+}
+
+/// A page as it goes into the book as a picture: turned by its angle, and cropped when the
+/// person cropped it.
 pub fn load_picture(page: &crate::model::Page, pdf_dpi: u32) -> Result<RgbImage> {
-    let img = load_page(&page.source, pdf_dpi)?;
+    let img = load_page_turned(&page.source, pdf_dpi, page.angle)?;
     Ok(match &page.crop {
         Some(r) => crop_part(&img, r),
         None => img,
@@ -251,17 +254,85 @@ fn render_pdf_page(file: &Path, page: u32, dpi: u32, out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The longest side, in pixels, a PDF page is ever rendered at: a 300 dpi rendering of a
+/// poster-sized page would take gigabytes of memory.
+pub const PDF_MAX_SIDE: u32 = 9000;
+
+/// A page's size in points (1/72 inch), from pdfinfo.
+fn pdf_page_points(file: &Path, page: u32) -> Option<(f32, f32)> {
+    let out = crate::paths::command("pdfinfo").args(["-f", &page.to_string(), "-l", &page.to_string()]).arg(file).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    // "Page    3 size: 595.276 x 841.89 pts (A4)" (or "Page size:" for a one-page file)
+    let line = s.lines().find(|l| l.starts_with("Page") && l.contains("size:"))?;
+    let dims = line.split("size:").nth(1)?;
+    let mut it = dims.split_whitespace();
+    let w: f32 = it.next()?.parse().ok()?;
+    it.next()?;
+    let h: f32 = it.next()?.parse().ok()?;
+    Some((w, h))
+}
+
+/// The largest picture on a PDF page, in its own pixels (a scan saved as PDF is one picture).
+fn pdf_page_picture(file: &Path, page: u32) -> Option<(u32, u32)> {
+    let out = crate::paths::command("pdfimages").args(["-f", &page.to_string(), "-l", &page.to_string(), "-list"]).arg(file).output().ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .skip(2)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() > 4 && f[2] == "image").then(|| Some((f[3].parse().ok()?, f[4].parse().ok()?))).flatten()
+        })
+        .max_by_key(|&(w, h): &(u32, u32)| w as u64 * h as u64)
+}
+
+/// The longest side to render a page at, when the dpi would make it too big: the page's own
+/// picture's size when it is a scan (nothing is gained above it), at most `PDF_MAX_SIDE`.
+/// None when the dpi is fine — so pages that opened before keep their exact size.
+pub fn pdf_render_cap(file: &Path, page: u32, dpi: u32) -> Option<u32> {
+    // asked each time a page is opened: remember the answer
+    type Memo = std::collections::HashMap<(PathBuf, u32, u32), Option<u32>>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    let key = (file.to_path_buf(), page, dpi);
+    if let Some(v) = MEMO.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&key).copied())) {
+        return v;
+    }
+    let v = measure_render_cap(file, page, dpi);
+    if let Ok(mut m) = MEMO.lock() {
+        m.get_or_insert_with(Default::default).insert(key, v);
+    }
+    v
+}
+
+fn measure_render_cap(file: &Path, page: u32, dpi: u32) -> Option<u32> {
+    let (w, h) = pdf_page_points(file, page)?;
+    let long = w.max(h) / 72.0 * dpi as f32;
+    if long <= PDF_MAX_SIDE as f32 {
+        return None;
+    }
+    let own = pdf_page_picture(file, page).map(|(a, b)| a.max(b)).filter(|&s| s >= 1000);
+    Some(own.unwrap_or(PDF_MAX_SIDE).min(PDF_MAX_SIDE))
+}
+
+fn pdf_size_key(file: &Path, page: u32, dpi: u32) -> String {
+    match pdf_render_cap(file, page, dpi) {
+        Some(c) => format!("#max{c}"),
+        None => String::new(),
+    }
+}
+
 fn render_pdf_page_to(file: &Path, page: u32, dpi: u32, out: &Path) -> Result<()> {
     let prefix = out.with_extension("");
-    let st = Command::new("pdftoppm")
-        .args(["-f", &page.to_string(), "-l", &page.to_string(), "-r", &dpi.to_string(), "-png", "-singlefile"])
-        .arg(file)
-        .arg(&prefix)
-        .status();
+    let mut args: Vec<String> = vec!["-f".into(), page.to_string(), "-l".into(), page.to_string()];
+    match pdf_render_cap(file, page, dpi) {
+        Some(cap) => args.extend(["-scale-to".into(), cap.to_string()]),
+        None => args.extend(["-r".into(), dpi.to_string()]),
+    }
+    args.extend(["-png".into(), "-singlefile".into()]);
+    let st = crate::paths::command("pdftoppm").args(&args).arg(file).arg(&prefix).status();
     if matches!(st, Ok(s) if s.success()) && out.exists() {
         return Ok(());
     }
-    let st = Command::new("magick").args(["-density", &dpi.to_string()]).arg(format!("{}[{}]", file.display(), page - 1)).arg(out).status();
+    let st = crate::paths::command("magick").args(["-density", &dpi.to_string()]).arg(format!("{}[{}]", file.display(), page - 1)).arg(out).status();
     if matches!(st, Ok(s) if s.success()) && out.exists() {
         return Ok(());
     }

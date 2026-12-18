@@ -41,7 +41,7 @@ fn load_font() -> Option<FontVec> {
             }
         }
     }
-    let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "serif:lang=ja"]).output().ok()?;
+    let out = crate::paths::command("fc-match").args(["-f", "%{file}", "serif:lang=ja"]).output().ok()?;
     let p = String::from_utf8_lossy(&out.stdout).to_string();
     FontVec::try_from_vec_and_index(std::fs::read(p.trim()).ok()?, 0).ok()
 }
@@ -83,7 +83,8 @@ fn layout() -> Vec<Placed> {
         let mut rubies: Vec<(usize, usize, String)> = vec![];
         for s in parse_ruby(para) {
             match s {
-                Seg::Text(t) | Seg::Emphasis(t) => chars.extend(t.chars()),
+                Seg::Text(t) => chars.extend(t.chars()),
+                Seg::Emphasis { text, .. } => chars.extend(text.chars()),
                 Seg::Ruby { base, reading } => {
                     let a = chars.len();
                     chars.extend(base.chars());

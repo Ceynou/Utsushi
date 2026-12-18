@@ -366,6 +366,40 @@ pub struct TightenOutcome {
     pub could_expand: bool,
 }
 
+/// Dark pixels lying on each side of a box's outline (left, top, right, bottom), after the
+/// page's black/white levels. Any count above zero or two means ink still touches that side:
+/// the box cuts a character and that side should grow.
+pub fn edge_ink(img: &RgbImage, b: &BBox, black: u8, white: u8) -> [usize; 4] {
+    let (w, h) = (img.width() as i64, img.height() as i64);
+    let x0 = (b.x0.round() as i64).clamp(0, w - 1);
+    let y0 = (b.y0.round() as i64).clamp(0, h - 1);
+    let x1 = ((b.x1.round() as i64) - 1).clamp(x0, w - 1);
+    let y1 = ((b.y1.round() as i64) - 1).clamp(y0, h - 1);
+    let span = (white as i32 - black as i32).max(1);
+    let luma = |x: i64, y: i64| -> u8 {
+        let p = img.get_pixel(x as u32, y as u32).0;
+        let v = (p[0] as i32 * 3 + p[1] as i32 * 6 + p[2] as i32) / 10;
+        ((v - black as i32) * 255 / span).clamp(0, 255) as u8
+    };
+    // the threshold between ink and paper around this box
+    let (mx, my) = ((x1 - x0) / 4 + 2, (y1 - y0) / 4 + 2);
+    let mut hist = [0u64; 256];
+    let step = (((x1 - x0 + 2 * mx) * (y1 - y0 + 2 * my)) / 60_000).max(1) as usize;
+    for y in ((y0 - my).max(0)..=(y1 + my).min(h - 1)).step_by(step) {
+        for x in ((x0 - mx).max(0)..=(x1 + mx).min(w - 1)).step_by(step) {
+            hist[luma(x, y) as usize] += 1;
+        }
+    }
+    let thr = ink_threshold(&hist);
+    let dark = |x: i64, y: i64| luma(x, y) < thr;
+    [
+        (y0..=y1).filter(|&y| dark(x0, y)).count(),
+        (x0..=x1).filter(|&x| dark(x, y0)).count(),
+        (y0..=y1).filter(|&y| dark(x1, y)).count(),
+        (x0..=x1).filter(|&x| dark(x, y1)).count(),
+    ]
+}
+
 /// Compute a reliable ink threshold for a crop (works both before and after black/white leveling).
 /// Uses the midpoint between Otsu's dark-class mean and light-class (paper) mean so contrast-stretched
 /// histograms with empty plateau bins never lock onto 0 or near-white paper grain.
@@ -952,6 +986,28 @@ pub fn normalize_line_thickness(lines: &mut [Line], page_w: f32, page_h: f32) ->
 
 #[cfg(test)]
 mod tests {
+
+    use super::*;
+
+    #[test]
+    fn edge_ink_finds_the_sides_that_cut_a_character() {
+        let mut img = RgbImage::from_pixel(200, 200, image::Rgb([245, 243, 238]));
+        // a "character" from x 60..100, y 60..140
+        for y in 60..140 {
+            for x in 60..100 {
+                if (x + y) % 3 != 0 {
+                    img.put_pixel(x, y, image::Rgb([30, 30, 30]));
+                }
+            }
+        }
+        // a box cutting its right side and bottom
+        let cut = edge_ink(&img, &BBox::new(50.0, 50.0, 90.0, 120.0), 0, 255);
+        assert_eq!(cut[0], 0, "{cut:?}");
+        assert_eq!(cut[1], 0, "{cut:?}");
+        assert!(cut[2] > 10 && cut[3] > 10, "{cut:?}");
+        // a box clear of it on every side
+        assert_eq!(edge_ink(&img, &BBox::new(50.0, 50.0, 110.0, 150.0), 0, 255), [0, 0, 0, 0]);
+    }
     #[test]
     fn finds_columns_and_furigana() {
         let img = crate::sample::sample_page(1);

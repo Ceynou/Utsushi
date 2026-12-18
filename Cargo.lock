@@ -3302,6 +3302,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "eframe",
+ "egui",
  "image",
  "jxl-oxide",
  "ort",

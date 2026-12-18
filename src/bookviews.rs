@@ -5,7 +5,7 @@ use crate::app::*;
 use crate::model::*;
 use crate::views::{corner_hit, draw_handles, edge_hit, move_edge, resize_box, rgb};
 use crate::vtext::{book_font, vchar};
-use eframe::egui::{self, Align2, Color32, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 impl App {
     pub fn layout_view(&mut self, ui: &mut Ui) {
@@ -151,7 +151,8 @@ impl App {
                 self.zone_sel = self.pr.zones.iter().enumerate().rev().find(|(_, z)| z.pages.applies(page_index) && zr(z).contains(pp)).map(|(i, _)| i);
             }
         }
-        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(Key::Delete)) {
+        let delete_shortcut = crate::keys::commands().iter().find(|c| c.id == "delete_selection").and_then(|c| crate::keys::command_shortcut(&self.settings, c));
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input_mut(|i| delete_shortcut.is_some_and(|s| s.consume(i))) {
             if let Some(i) = self.zone_sel.take() {
                 if i < self.pr.zones.len() {
                     self.pr.zones.remove(i);
@@ -336,6 +337,8 @@ impl App {
                     }
                 }
             }
+            ui.checkbox(&mut d.auto_straighten, "Straighten tilted pages when reading them")
+                .on_hover_text("Measure each new page's angle from its text and turn it straight before finding boxes (Page view → Angle sets it by hand)");
             ui.checkbox(&mut d.auto_tighten, "Auto-tighten boxes (shrinks past touching ruby)")
                 .on_hover_text("Tighten detected boxes around ink & character boxes and shrink line boxes past touching ruby boxes");
             ui.checkbox(&mut d.prompt_to_expand, "Prompt to expand when characters extend outside")
@@ -352,7 +355,7 @@ impl App {
                 if bt.clicked() {
                     do_tighten = true;
                 }
-                if ui.small_button("Nearby ink…").on_hover_text("Preview expand-only boxes for the whole page around nearby characters or ink, then Apply or Cancel").clicked() {
+                if ui.small_button("Nearby ink…").on_hover_text("Find furigana: groups of ink outside every box, beside a text line, become proposed ruby boxes. Apply adds them, reads them and links them to their kanji").clicked() {
                     do_ink_preview = true;
                 }
                 let bir = ui.small_button("Infer ruby").on_hover_text("Infer furigana (ruby) boxes on this page, tighten them, and link their readings (R)");
@@ -553,9 +556,9 @@ impl App {
                 } else {
                     painter.text(pos, Align2::CENTER_CENTER, cell.ch, FontId::new(size, font.family.clone()), ink);
                 }
-                if cell.emph {
-                    let d = if vertical { Pos2::new(axis + fs * 0.62, along) } else { Pos2::new(along, axis - fs * 0.62) };
-                    painter.circle_filled(d, fs * 0.08, ink);
+                if let Some(style) = cell.emph.filter(|s| !s.is_class()) {
+                    let d = if vertical { Pos2::new(axis + fs * 0.64, along) } else { Pos2::new(along, axis - fs * 0.64) };
+                    painter.text(d, Align2::CENTER_CENTER, style.mark_char(vertical), FontId::new(fs * 0.42, font.family.clone()), ink);
                 }
                 if let Some((reading, n)) = &cell.ruby {
                     let rn = reading.chars().count().max(1) as f32;
@@ -580,6 +583,9 @@ impl App {
         ui.spacing_mut().slider_width = 105.0;
         ui.add_space(2.0);
         ui.heading("About the book");
+        let found = self.meta_found.clone();
+        let mut meta_action: Option<&'static str> = None;
+        let mut use_found: Vec<usize> = vec![];
         let info = &mut self.pr.info;
         let before = info.clone();
         let mut copy_metadata = false;
@@ -601,8 +607,55 @@ impl App {
             ui.add(egui::TextEdit::singleline(&mut info.publisher).desired_width(205.0));
             ui.end_row();
         });
-        if ui.small_button("Copy details from another project…").on_hover_text("Reuse title, author, publisher, credits, colophon details and custom fields for another volume. Scans, output settings, CSS and the unique book id are not copied.").clicked() {
-            copy_metadata = true;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui.small_button("Find details on the pages").on_hover_text("Read the release date, publisher, label, author reading, illustrator, designer and copyright from the colophon (奥付), credits, author profile and title pages").clicked() {
+                meta_action = Some("find");
+            }
+            if ui.small_button("Copy details from another project…").on_hover_text("Reuse title, author, publisher, credits, colophon details and custom fields for another volume. Scans, output settings, CSS and the unique book id are not copied.").clicked() {
+                copy_metadata = true;
+            }
+            if ui.small_button("Give other books these details…").on_hover_text("For a series: pick the other volumes' project files; they get this book's author, publisher, label, credits, custom CSS and export choices. Their own titles, dates, copyright and pages stay.").clicked() {
+                meta_action = Some("series");
+            }
+            if ui.small_button("Use for new books").on_hover_text("Every book you start from now on begins with these shared details (author, label, credits, styling, export choices)").clicked() {
+                meta_action = Some("defaults");
+            }
+        });
+        if let Some(found) = found.as_ref() {
+            egui::Frame::new().fill(BG3).corner_radius(4.0).inner_margin(6).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Found on the pages ({})", found.len())).strong());
+                    let differing: Vec<usize> = (0..found.len()).filter(|&i| found[i].field.current(info) != found[i].value).collect();
+                    if !differing.is_empty() && ui.small_button("Use all").clicked() {
+                        use_found = differing;
+                    }
+                    if ui.small_button("×").on_hover_text("Close").clicked() {
+                        meta_action = Some("close");
+                    }
+                });
+                if found.is_empty() {
+                    ui.label(RichText::new("Nothing found: mark the colophon page as Colophon (奥付) and the credits pages as Credits / notes, then try again.").small().color(MUTED));
+                }
+                for (i, s) in found.iter().enumerate() {
+                    let now = s.field.current(info);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(format!("{}:", s.field.label())).small().color(MUTED));
+                        ui.label(RichText::new(&s.value).small().strong());
+                        ui.label(RichText::new(format!("p.{}", s.page + 1)).small().color(MUTED));
+                        if now == s.value {
+                            ui.label(RichText::new("✓").small().color(OK));
+                        } else {
+                            if !now.is_empty() {
+                                ui.label(RichText::new(format!("(now: {now})")).small().color(WARN));
+                            }
+                            if ui.small_button("Use").clicked() {
+                                use_found.push(i);
+                            }
+                        }
+                    });
+                }
+            });
         }
         egui::CollapsingHeader::new(format!("Credits & custom metadata ({})", info.extra_metadata.len())).id_salt("extra-metadata").default_open(true).show(ui, |ui| {
             ui.label(RichText::new("Cover artist and illustrator are ready to fill in. Add any other Dublin Core field; credits accept a MARC role such as art, ill, edt or trl.").small().color(MUTED));
@@ -656,7 +709,7 @@ impl App {
         });
         ui.add_space(3.0);
         ui.checkbox(&mut info.vertical, "Vertical writing, right to left (縦書き)");
-        ui.checkbox(&mut info.auto_tcy, "Upright short numbers/letters and ? / !? (縦中横)").on_hover_text("Keeps lone question marks upright too; a two-mark pair such as !? shares one character square");
+        ui.checkbox(&mut info.auto_tcy, "Upright short numbers/letters and ? / !? (縦中横)").on_hover_text("Keeps lone ! and ? (and runs of three) upright too; a two-mark pair such as !? shares one character square");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut info.make_titlepage, "Title page").on_hover_text("Made from the title and author, unless a page is marked as the title page");
             ui.checkbox(&mut info.make_toc, "Table of contents (目次)");
@@ -666,6 +719,35 @@ impl App {
             ui.add(egui::TextEdit::multiline(&mut info.caution_text).desired_rows(2).desired_width(f32::INFINITY));
         }
         egui::CollapsingHeader::new("Book styling (CSS)").id_salt("book-css").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Stylesheet:");
+                if info.stylesheet.trim().is_empty() {
+                    ui.label(RichText::new("the one that comes with Utsushi").small().color(MUTED));
+                } else {
+                    let path = std::path::Path::new(info.stylesheet.trim());
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let ok = path.is_file();
+                    ui.label(RichText::new(if ok { name } else { format!("{name} (missing: Utsushi's own is used)") }).small().color(if ok { OK } else { WARN })).on_hover_text(info.stylesheet.trim());
+                }
+                if ui.small_button("Use a stylesheet file…").on_hover_text("Write the EPUB and HTML with this CSS file instead of the built-in stylesheet. It is read at each export, so changes to the file show in the next export.").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("The stylesheet this book is written with").add_filter("CSS", &["css"]).pick_file() {
+                        info.stylesheet = path.display().to_string();
+                    }
+                }
+                if ui.small_button("Save the built-in one as a file…").on_hover_text("A copy of the stylesheet that comes with Utsushi, to edit; the book then uses that file").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Save the built-in stylesheet").set_file_name("book-style.css").add_filter("CSS", &["css"]).save_file() {
+                        match std::fs::write(&path, crate::epub::BASE_CSS) {
+                            Ok(()) => info.stylesheet = path.display().to_string(),
+                            Err(e) => css_error = Some(format!("Could not write {}: {e}", path.display())),
+                        }
+                    }
+                }
+                if !info.stylesheet.trim().is_empty() && ui.small_button("Back to the built-in one").clicked() {
+                    info.stylesheet.clear();
+                }
+            });
+            ui.label(RichText::new("Profiles (Edit → Profiles…) can carry a stylesheet, so every new book of a kind starts with it.").small().color(MUTED));
+            ui.separator();
             ui.label(RichText::new("These rules are appended to the EPUB and HTML stylesheet, after the publisher-style defaults. Useful selectors: body, p, .midashi-1, ruby > rt, .p-titlepage, .p-colophon.").small().color(MUTED));
             ui.add(egui::TextEdit::multiline(&mut info.custom_css).id_salt("custom-book-css").font(egui::TextStyle::Monospace).desired_rows(6).desired_width(f32::INFINITY).hint_text("/* Example */\nbody { line-height: 1.8; }\nruby > rt { font-size: 0.45em; }"));
             ui.horizontal_wrapped(|ui| {
@@ -703,20 +785,14 @@ impl App {
             ui.selectable_value(&mut info.para_spacing, ParaSpacing::Line, "empty line");
         });
         ui.add(egui::Slider::new(&mut info.line_height, 1.3..=2.2).text("line spacing"));
-        ui.checkbox(&mut info.tidy_text, "Tidy OCR punctuation and stray spaces").on_hover_text("Fixes lookalikes such as ・・・ and ーー, spaces between Japanese characters and half-width brackets. Existing … and ─ characters keep their exact count. Your text in the project is not changed.");
+        ui.checkbox(&mut info.tidy_text, "Tidy OCR punctuation and stray spaces").on_hover_text("Fixes lookalikes such as ・・・ and ーー, spaces between Japanese characters, half-width brackets, half-width ! and ? (made full-width, with a full-width space after them inside a sentence). Existing … and ─ characters keep their exact count. Your text in the project is not changed.");
         ui.checkbox(&mut info.split_spoken, "Each spoken line (「…」) is its own paragraph").on_hover_text("Cuts paragraphs where 」 is followed by 「, where a sentence ends right before 「, and starts a new paragraph after a column ending with 」 unless the next one carries on (「…」と言った)");
         ui.checkbox(&mut info.keep_placement, "Keep lines placed lower (signatures, dates)").on_hover_text("A line set at the bottom becomes right-aligned (地付き); a line set several characters down keeps its indent");
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut info.keep_ruby, "Keep ruby (furigana)");
             ui.checkbox(&mut info.keep_emphasis, "Keep emphasis (傍点)");
         });
-        ui.checkbox(&mut info.jxl_images, "JPEG XL pictures").on_hover_text("Scans that are JPEG (JPEG files, and PDF pages made of one JPEG, even split or cropped) are repacked into JPEG XL without losing anything and about 20% smaller; other pictures are encoded from their pixels. Needs libjxl's cjxl. Note: JPEG XL is not one of the EPUB standard picture formats, so some reading apps can't show it.");
-        if info.jxl_images {
-            ui.label(RichText::new("⚠ JPEG XL isn't an EPUB standard picture format: check your reading app shows it.").small().color(WARN));
-        }
-        ui.checkbox(&mut info.lossless_images, if info.jxl_images { "Lossless (for pictures that aren't JPEG)" } else { "Lossless pictures (PNG)" }).on_hover_text("Every pixel kept as scanned. Files are much larger than JPEG; best for line art and scans you won't re-compress.");
-        ui.add_enabled(!info.lossless_images, egui::Slider::new(&mut info.image_quality, 50..=100).text("picture quality (JPEG)"));
-        ui.add(egui::Slider::new(&mut info.image_max, 1200..=8000).step_by(100.0).suffix(" px").text("largest picture side")).on_hover_text("Bigger pictures are scaled down to this; set it above the scan's size to keep the scan's full size");
+        picture_settings(ui, info);
         ui.label("Note for the colophon (奥付)");
         ui.add(egui::TextEdit::multiline(&mut info.colophon_note).desired_rows(1).desired_width(f32::INFINITY));
         if *info != before {
@@ -724,6 +800,27 @@ impl App {
         }
         if copy_metadata {
             self.copy_metadata_from_project();
+        }
+        if !use_found.is_empty() {
+            if let Some(found) = self.meta_found.clone() {
+                for i in use_found {
+                    if let Some(s) = found.get(i) {
+                        s.field.apply(&mut self.pr.info, &s.value);
+                    }
+                }
+                self.changed();
+            }
+        }
+        match meta_action {
+            Some("find") => self.meta_found = Some(crate::metadata::metadata_from_pages(&self.pr)),
+            Some("close") => self.meta_found = None,
+            Some("series") => self.copy_series_to_projects(),
+            Some("defaults") => {
+                self.settings.default_info = Some(self.pr.info.clone());
+                self.settings.save();
+                self.notify("New books will start with this book's shared details (their own title comes from the scans).");
+            }
+            _ => {}
         }
         if let Some(error) = css_error {
             self.warn(error);
@@ -757,6 +854,85 @@ impl App {
             row(ui, has_colophon, if has_colophon { "Colophon details given".into() } else { "Colophon: fill in its details above, or mark the scanned 奥付 page".into() });
         }
         row(ui, titled > 0, format!("{titled} chapter title(s) for the contents"));
+        {
+            // ornament lines (✽, ◆…) read best as the scan's own picture
+            let orn = self.pr.pages.iter().flat_map(|p| &p.lines).filter(|l| l.kind.in_book() && !l.shows_picture() && is_ornament(&l.text)).count();
+            let pics = self.pr.pages.iter().flat_map(|p| &p.lines).filter(|l| l.kind.in_book() && l.shows_picture()).count();
+            ui.horizontal_wrapped(|ui| {
+                row(ui, orn == 0, if orn == 0 { format!("Ornament lines: {pics} shown as pictures") } else { format!("{orn} ornament line(s) (✽, ◆…) shown as text") });
+                if orn > 0 && ui.small_button("Show them as pictures").on_hover_text("Lines that are only a symbol or two (✽ ◆ ＊ ☆…) use the scan's own picture of them in the book").clicked() {
+                    let n = self.set_picture_where(true, |l| is_ornament(&l.text));
+                    self.notify(format!("{n} ornament line(s) now show their picture from the scan."));
+                }
+            });
+            // each kind of ornament can also be replaced by a picture file of the person's
+            let mut kinds: Vec<(String, usize, Option<String>)> = vec![];
+            for l in self.pr.pages.iter().flat_map(|p| &p.lines).filter(|l| l.kind.in_book() && (is_ornament(&l.text) || l.picture_file.is_some())) {
+                let t = l.plain().trim().to_string();
+                match kinds.iter_mut().find(|k| k.0 == t) {
+                    Some(k) => {
+                        k.1 += 1;
+                        if k.2.is_none() {
+                            k.2 = l.picture_file.clone();
+                        }
+                    }
+                    None => kinds.push((t, 1, l.picture_file.clone())),
+                }
+            }
+            if !kinds.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Your own image for:").small());
+                    for (t, n, file) in kinds.into_iter().take(10) {
+                        let label = match &file {
+                            Some(f) => format!("「{t}」 ×{n} → {}", std::path::Path::new(f).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()),
+                            None => format!("「{t}」 ×{n} → image…"),
+                        };
+                        if ui.small_button(label).on_hover_text("Choose a picture file to show in the book instead of every line with exactly this text").clicked() {
+                            if let Some(p) = crate::editor::pick_box_picture() {
+                                let n = self.set_pictures_where(|l| l.plain().trim() == t, |l| {
+                                    l.as_picture = true;
+                                    l.picture_file = Some(p.clone());
+                                });
+                                self.notify(format!("{n} line(s) reading 「{t}」 now show your image in the book."));
+                            }
+                        }
+                        if file.is_some() && ui.small_button("×").on_hover_text(format!("Stop using the image for 「{t}」 (the scan's picture is used)")).clicked() {
+                            let n = self.set_pictures_where(|l| l.plain().trim() == t, |l| l.picture_file = None);
+                            self.notify(format!("{n} line(s) reading 「{t}」 use the scan's picture again."));
+                        }
+                    }
+                });
+            }
+        }
+        {
+            // ！ and ？ inside a sentence are followed by a full-width space
+            let lacking: Vec<(usize, u64)> = self.pr.pages.iter().enumerate().flat_map(|(pi, p)| p.lines.iter().filter(|l| l.kind.in_book() && crate::auto::missing_space_after_marks(&l.text) > 0).map(move |l| (pi, l.id))).collect();
+            let tidy_on = self.pr.info.tidy_text;
+            ui.horizontal_wrapped(|ui| {
+                row(ui, lacking.is_empty(), if lacking.is_empty() {
+                    "Every ！ and ？ inside a sentence has its full-width space after it".into()
+                } else {
+                    format!("{} line(s) with no full-width space after ！ or ？ inside a sentence{}", lacking.len(), if tidy_on { " (export adds it)" } else { "" })
+                });
+                if !lacking.is_empty() {
+                    if ui.small_button("Next one").on_hover_text("Show the next such line in the Check view").clicked() {
+                        let here = self.sel.and_then(|id| lacking.iter().position(|&(pi, l)| pi == self.cur && l == id));
+                        let (pi, id) = match here {
+                            Some(k) => lacking[(k + 1) % lacking.len()],
+                            None => lacking.iter().copied().find(|&(pi, _)| pi >= self.cur).unwrap_or(lacking[0]),
+                        };
+                        self.go_page(pi);
+                        self.mode = Mode::Check;
+                        self.check_ruby = false;
+                        self.sel = Some(id);
+                    }
+                    if ui.small_button("Add the spaces").on_hover_text("Write the space into those lines (with the rest of the punctuation tidy: half-width ! and ? become full-width). Ctrl+Z undoes it page by page.").clicked() {
+                        let n = self.add_mark_spaces();
+                        self.notify(format!("Added the space after ！ or ？ in {n} line(s)."));
+                    }
+                }
+            });
+        }
         let issues = crate::structure::punctuation_issues(self.book());
         row(ui, issues.is_empty(), if issues.is_empty() { "Punctuation looks right".into() } else { format!("{} punctuation question(s) — see below", issues.len()) });
         if !issues.is_empty() {
@@ -832,7 +1008,7 @@ pub struct Cell {
     pub at: f32,
     pub scale: f32,
     pub ruby: Option<(String, usize)>,
-    pub emph: bool,
+    pub emph: Option<EmphasisStyle>,
 }
 
 /// Break a chapter into columns of `per_col` characters, as a reader app would show it.
@@ -842,35 +1018,40 @@ pub fn layout_columns(ch: &crate::structure::Chapter, per_col: usize) -> Vec<Vec
     for b in &ch.blocks {
         match b {
             Block::Blank => cols.push(vec![]),
+            Block::LinePicture { alt, indent, .. } => {
+                let label = format!("［{alt}］");
+                let first = (*indent as usize).min(per_col.saturating_sub(1));
+                cols.push(label.chars().enumerate().map(|(i, c)| Cell { ch: c, at: (first + i) as f32, scale: 1.0, ruby: None, emph: None }).collect());
+            }
             Block::Image { page } | Block::Opener { page } => {
                 cols.push(vec![]);
                 let label = format!("［挿絵　p.{}］", page + 1);
-                cols.push(label.chars().enumerate().map(|(i, c)| Cell { ch: c, at: (i + 2) as f32, scale: 1.0, ruby: None, emph: false }).collect());
+                cols.push(label.chars().enumerate().map(|(i, c)| Cell { ch: c, at: (i + 2) as f32, scale: 1.0, ruby: None, emph: None }).collect());
                 cols.push(vec![]);
             }
             Block::Heading { level, text, .. } => {
                 cols.push(vec![]);
                 let indent = if *level == 1 { 3.0 } else { 2.0 };
                 let scale = if *level == 1 { 1.3 } else { 1.12 };
-                cols.push(plain_text(text).chars().enumerate().map(|(i, c)| Cell { ch: c, at: indent + i as f32 * scale, scale, ruby: None, emph: false }).collect());
+                cols.push(plain_text(text).chars().enumerate().map(|(i, c)| Cell { ch: c, at: indent + i as f32 * scale, scale, ruby: None, emph: None }).collect());
                 cols.push(vec![]);
             }
             Block::Placed { text, indent, end, .. } => {
                 let chars: Vec<char> = plain_text(text).chars().collect();
                 let n = chars.len();
                 let first = if *end { per_col.saturating_sub(n) } else { (*indent as usize).min(per_col.saturating_sub(1)) };
-                cols.push(chars.iter().enumerate().map(|(i, c)| Cell { ch: *c, at: (first + i) as f32, scale: 1.0, ruby: None, emph: false }).collect());
+                cols.push(chars.iter().enumerate().map(|(i, c)| Cell { ch: *c, at: (first + i) as f32, scale: 1.0, ruby: None, emph: None }).collect());
             }
             Block::Para { text, .. } => {
-                let mut cells: Vec<(char, Option<(String, usize)>, bool)> = vec![];
+                let mut cells: Vec<(char, Option<(String, usize)>, Option<EmphasisStyle>)> = vec![];
                 for seg in parse_ruby(text) {
                     match seg {
-                        Seg::Text(t) => cells.extend(t.chars().map(|c| (c, None, false))),
-                        Seg::Emphasis(t) => cells.extend(t.chars().map(|c| (c, None, true))),
+                        Seg::Text(t) => cells.extend(t.chars().map(|c| (c, None, None))),
+                        Seg::Emphasis { text, style } => cells.extend(text.chars().map(|c| (c, None, Some(style)))),
                         Seg::Ruby { base, reading } => {
                             let n = base.chars().count();
                             for (i, c) in base.chars().enumerate() {
-                                cells.push((c, if i == 0 { Some((reading.clone(), n)) } else { None }, false));
+                                cells.push((c, if i == 0 { Some((reading.clone(), n)) } else { None }, None));
                             }
                         }
                     }
@@ -885,4 +1066,97 @@ pub fn layout_columns(ch: &crate::structure::Chapter, per_col: usize) -> Vec<Vec
         }
     }
     cols
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_preview_keeps_each_emphasis_style() {
+        let styles: Vec<EmphasisStyle> = EmphasisStyle::STANDARD.into_iter().chain([EmphasisStyle::Custom('※')]).collect();
+        let text = styles.iter().map(|&style| emphasis_markup("強", style)).collect::<String>();
+        let chapter = crate::structure::Chapter { title: String::new(), blocks: vec![crate::structure::Block::Para { text, page: 0 }], afterword: false };
+        let cells: Vec<Cell> = layout_columns(&chapter, 100).into_iter().flatten().collect();
+        assert_eq!(cells.len(), styles.len());
+        for (cell, style) in cells.iter().zip(styles) {
+            assert_eq!(cell.emph, Some(style));
+            assert_eq!(cell.ch, '強');
+        }
+    }
+}
+
+/// The book's picture format and that format's own settings.
+fn picture_settings(ui: &mut Ui, info: &mut BookInfo) {
+    ui.label(RichText::new("Pictures").strong());
+    let fmt = info.picture_format();
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label("Format:");
+        for f in PicFormat::ALL {
+            if ui.selectable_label(fmt == f, f.label()).on_hover_text(f.hint()).clicked() {
+                info.pic_format = Some(f);
+                info.jxl_images = f == PicFormat::Jxl;
+            }
+        }
+    });
+    let fmt = info.picture_format();
+    if fmt == PicFormat::Original {
+        ui.label(RichText::new("Each scan's own file goes in as it is (JPEG, PNG, GIF, WebP, AVIF, JPEG XL); split or cropped JPEG pages are cut without loss. Turned pages, other crops, PDF pages that aren't one JPEG and pictures above the largest side are made in:").small().color(MUTED));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label("  Fallback:");
+            for f in PicFormat::ALL.into_iter().filter(|f| *f != PicFormat::Original) {
+                ui.selectable_value(&mut info.original_fallback, f, f.label()).on_hover_text(f.hint());
+            }
+        });
+        format_settings(ui, info, info.original_fallback.or_jpeg());
+    } else {
+        format_settings(ui, info, fmt);
+    }
+    if !fmt.in_epub_standard() && (fmt != PicFormat::Original || !info.original_fallback.in_epub_standard()) {
+        let what = if fmt == PicFormat::Original { "Original AVIF or JPEG XL files, and this fallback," } else { fmt.label() };
+        ui.label(RichText::new(format!("⚠ {what} isn't an EPUB standard picture format: check your reading app shows it.")).small().color(WARN));
+    } else if fmt == PicFormat::Original {
+        ui.label(RichText::new("⚠ AVIF or JPEG XL scans kept as they are aren't EPUB standard picture formats.").small().color(MUTED));
+    }
+    for f in [fmt, info.original_fallback] {
+        if let Some(m) = crate::pictures::missing_tools(info, f) {
+            ui.label(RichText::new(format!("⚠ {m}")).small().color(WARN));
+        }
+    }
+    ui.add(egui::Slider::new(&mut info.image_max, 1200..=12000).step_by(100.0).suffix(" px").text("largest picture side")).on_hover_text("Bigger pictures are scaled down to this; set it above the scan's size to keep the scan's full size");
+}
+
+/// One format's own settings.
+fn format_settings(ui: &mut Ui, info: &mut BookInfo, f: PicFormat) {
+    match f {
+        PicFormat::Jpeg | PicFormat::Original => {
+            ui.add(egui::Slider::new(&mut info.image_quality, 40..=100).text("JPEG quality")).on_hover_text("Higher: closer to the scan, larger files. 85–92 looks like the scan to most eyes");
+        }
+        PicFormat::Png => {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label("  PNG compression:");
+                ui.selectable_value(&mut info.png_compression, 0, "fast");
+                ui.selectable_value(&mut info.png_compression, 1, "balanced");
+                ui.selectable_value(&mut info.png_compression, 2, "smallest files").on_hover_text("Slower to export; the pictures are the same, only the files are smaller");
+            });
+        }
+        PicFormat::WebP => {
+            ui.checkbox(&mut info.lossless_images, "Lossless WebP").on_hover_text("Every pixel kept; files are smaller than PNG");
+            ui.add_enabled(!info.lossless_images, egui::Slider::new(&mut info.webp_quality, 1..=100).text("WebP quality"));
+        }
+        PicFormat::Avif => {
+            ui.checkbox(&mut info.lossless_images, "Lossless AVIF");
+            ui.add_enabled(!info.lossless_images, egui::Slider::new(&mut info.avif_quality, 1..=100).text("AVIF quality")).on_hover_text("AVIF keeps a good look at lower numbers than JPEG: 60–75 is usually plenty");
+            ui.add(egui::Slider::new(&mut info.avif_speed, 0..=10).text("AVIF speed")).on_hover_text("Lower: slower export, smaller files");
+        }
+        PicFormat::Jxl => {
+            ui.checkbox(&mut info.jxl_repack_jpeg, "Repack JPEG scans without loss").on_hover_text("JPEG files, and PDF pages made of one JPEG (even split or cropped), become JPEG XL about 20% smaller, and the original JPEG can be rebuilt bit for bit (needs jpegtran for split or cropped pages)");
+            ui.checkbox(&mut info.lossless_images, "Lossless for the other pictures");
+            ui.add_enabled(!info.lossless_images, egui::Slider::new(&mut info.jxl_quality, 50..=100).text("JPEG XL quality"));
+            ui.add(egui::Slider::new(&mut info.jxl_effort, 1..=9).text("JPEG XL effort")).on_hover_text("Higher: slower export, smaller files");
+        }
+    }
 }

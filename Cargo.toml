@@ -8,9 +8,15 @@ description = "Book-scan transcription studio for Japanese: OCR, review, ruby an
 name = "utsushi"
 path = "src/main.rs"
 
+[features]
+# AVIF scans read inside the app (needs the dav1d library); without it, AVIF goes through ImageMagick.
+default = ["avif"]
+avif = ["image/avif-native"]
+
 [dependencies]
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "clipboard"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif", "tiff", "avif-native"] }
+egui = { version = "0.37", features = ["serde"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif", "tiff"] }
 jxl-oxide = { version = "0.12.6", features = ["image"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 ort = { version = "=2.0.0-rc.15" }

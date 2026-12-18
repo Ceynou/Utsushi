@@ -359,18 +359,42 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x3000..=0x30FF | 0x3400..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
 }
 
+/// ！ and ？ in any spelling (half-width, full-width, or two in one character).
+pub fn is_mark(c: char) -> bool {
+    matches!(c, '!' | '?' | '！' | '？' | '⁉' | '⁈' | '‼' | '⁇')
+}
+
+/// After ！ or ？ inside a sentence a full-width space comes before the text goes on
+/// (「えっ！　なに？」). Not before a closing bracket, other punctuation, a space or the end.
+pub fn wants_space_after_mark(next: char) -> bool {
+    !(next.is_whitespace() || is_mark(next) || "」』）)〉》】〕］]｝}”’\"'、。，．,.…‥─―—ー～〜・：；:;♪☆★♥♡".contains(next))
+}
+
+/// How many ！/？ inside the line are followed straight by more text, with no full-width space.
+pub fn missing_space_after_marks(text: &str) -> usize {
+    let c = Annotated::parse(text).chars;
+    (1..c.len()).filter(|&k| is_mark(c[k - 1]) && !is_mark(c[k]) && wants_space_after_mark(c[k]) || (is_mark(c[k - 1]) && c[k] == ' ' && c.get(k + 1).is_some_and(|&x| wants_space_after_mark(x)))).count()
+}
+
+fn japanese_letter(c: char) -> bool {
+    matches!(c as u32, 0x3041..=0x30FF) || is_kanji(c)
+}
+
 fn katakana(c: char) -> bool {
     matches!(c as u32, 0x30A1..=0x30FA | 0x30FC | 0xFF66..=0xFF9D)
 }
 
 /// Fix what the reader commonly gets wrong in Japanese text, keeping ruby and emphasis:
 /// stray spaces between Japanese characters, 「・・・」 or 「...」 for 「……」, dashes read as
-/// 「ーー」 or 「--」, half-width brackets and quotes. Existing … and ─ characters keep
-/// their count: tidying must never add another punctuation mark just to make a pair.
+/// 「ーー」 or 「--」, half-width brackets and quotes, half-width ! and ? (turned sideways in
+/// vertical books) made full-width with a full-width space after them inside a sentence.
+/// Existing … and ─ characters keep their count: tidying must never add another
+/// punctuation mark just to make a pair.
 pub fn tidy(text: &str) -> String {
     let an = Annotated::parse(text);
     let c = &an.chars;
     let n = c.len();
+    let japanese = c.iter().any(|&x| japanese_letter(x));
     // new chars, and for each old index the new index it maps to
     let mut out: Vec<char> = Vec::with_capacity(n);
     let mut map: Vec<usize> = vec![0; n + 1];
@@ -404,16 +428,21 @@ pub fn tidy(text: &str) -> String {
                 j += 1;
             }
             if dots >= 3 || c[i] == '…' {
-                for k in i..j {
-                    map[k] = out.len();
-                }
+                let start = out.len();
                 if c[i..j].iter().all(|&x| x == '…') {
                     // One OCR ellipsis is one character in the corrected transcript. Do not
                     // silently turn … into …… (or ……… into …………) during export.
+                    // Each … keeps its own place, so a style on one of them stays on that one.
+                    for k in i..j {
+                        map[k] = start + (k - i);
+                    }
                     out.extend(std::iter::repeat_n('…', j - i));
                 } else {
                     // Lookalikes such as ・・・ or ... still become Japanese ellipses.
                     let pairs = dots.div_ceil(6).max(1);
+                    for k in i..j {
+                        map[k] = start + ((k - i) * pairs * 2 / (j - i)).min(pairs * 2 - 1);
+                    }
                     out.extend(std::iter::repeat_n('…', pairs * 2));
                 }
                 i = j;
@@ -432,8 +461,9 @@ pub fn tidy(text: &str) -> String {
             let only_long = c[i..j].iter().all(|&x| x == 'ー' || x == '一');
             let lone_kanji_one = c[i..j].iter().all(|&x| x == '一');
             if len >= 2 && !(after_kana && only_long) && !lone_kanji_one || (len >= 2 && c[i..j].iter().all(|&x| matches!(x, '―' | '─' | '—' | '━'))) {
+                // each dash keeps its own place (a style on one stays on that one)
                 for k in i..j {
-                    map[k] = out.len();
+                    map[k] = out.len() + (k - i);
                 }
                 // Normalize the dash shape without rounding an odd run up to an even one.
                 out.extend(std::iter::repeat_n('─', len));
@@ -441,29 +471,36 @@ pub fn tidy(text: &str) -> String {
                 continue;
             }
         }
-        // !? as one pair, half-width, so the book sets it upright in one square (縦中横)
-        let bang = |x: char| matches!(x, '!' | '?' | '！' | '？');
-        let half = |x: char| match x {
-            '！' => '!',
-            '？' => '?',
-            o => o,
-        };
-        let combined = match ch {
-            '⁉' => Some("!?"),
-            '⁈' => Some("?!"),
-            '‼' => Some("!!"),
-            _ => None,
-        };
-        if let Some(pair) = combined {
-            out.extend(pair.chars());
-            i += 1;
-            continue;
-        }
-        if bang(ch) && i + 1 < n && bang(c[i + 1]) && !(i + 2 < n && bang(c[i + 2])) && !(i > 0 && bang(c[i - 1])) {
-            map[i + 1] = out.len() + 1;
-            out.push(half(ch));
-            out.push(half(c[i + 1]));
-            i += 2;
+        // ！ and ？ in Japanese text: full-width (the book sets a pair in one square itself),
+        // and a full-width space after them when the sentence goes on
+        if japanese && is_mark(ch) {
+            let mut j = i;
+            while j < n && is_mark(c[j]) && !in_ruby(j) {
+                map[j] = out.len();
+                let full = |x: char| match x {
+                    '!' => '！',
+                    '?' => '？',
+                    o => o,
+                };
+                match c[j] {
+                    '⁉' => out.extend(['！', '？']),
+                    '⁈' => out.extend(['？', '！']),
+                    '‼' => out.extend(['！', '！']),
+                    '⁇' => out.extend(['？', '？']),
+                    x => out.push(full(x)),
+                }
+                j += 1;
+            }
+            i = j;
+            if i < n {
+                if c[i] == ' ' && i + 1 < n && wants_space_after_mark(c[i + 1]) {
+                    map[i] = out.len();
+                    out.push('　');
+                    i += 1;
+                } else if wants_space_after_mark(c[i]) {
+                    out.push('　');
+                }
+            }
             continue;
         }
         let fixed = match ch {
@@ -475,8 +512,6 @@ pub fn tidy(text: &str) -> String {
             '｣' => '」',
             '､' => '、',
             '｡' => '。',
-            '!' if !(i + 1 < n && matches!(c[i + 1], '!' | '?')) && !(i > 0 && matches!(c[i - 1], '!' | '?')) && i > 0 && is_cjk(c[i - 1]) => '！',
-            '?' if !(i + 1 < n && matches!(c[i + 1], '!' | '?')) && !(i > 0 && matches!(c[i - 1], '!' | '?')) && i > 0 && is_cjk(c[i - 1]) => '？',
             o => o,
         };
         // 。。 and 、、 read twice: keep one
@@ -489,7 +524,7 @@ pub fn tidy(text: &str) -> String {
     }
     map[n] = out.len();
     let ruby = an.ruby.iter().map(|r| (map[r.0], map[r.1.min(n)], r.2.clone())).filter(|r| r.0 < r.1).collect();
-    let emph = an.emph.iter().map(|e| (map[e.0], map[e.1.min(n)])).filter(|e| e.0 < e.1).collect();
+    let emph = an.emph.iter().map(|e| Emphasis { a: map[e.a], b: map[e.b.min(n)], style: e.style }).filter(|e| e.a < e.b).collect();
     Annotated { chars: out, ruby, emph }.render()
 }
 
@@ -600,20 +635,45 @@ impl crate::app::App {
                 let t = tidy(&l.text);
                 (t != l.text).then_some((k, t))
             }).collect();
-            if changed.is_empty() {
-                continue;
-            }
-            self.cur = pi;
-            self.snapshot();
-            for (k, t) in changed {
-                self.pr.pages[pi].lines[k].text = t;
-                n += 1;
-            }
+            self.apply_line_texts(pi, changed, &mut n);
         }
         self.cur = cur;
         self.book_cache = None;
         self.changed();
         self.notify(format!("Tidied {n} line(s) (Ctrl+Z undoes it page by page)"));
+    }
+
+    /// Give every line that lacks it the full-width space after ！ or ？ inside a sentence
+    /// (with the rest of the punctuation tidy). Returns how many lines changed.
+    pub fn add_mark_spaces(&mut self) -> usize {
+        let mut n = 0;
+        let cur = self.cur;
+        for pi in 0..self.pr.pages.len() {
+            let changed: Vec<(usize, String)> = self.pr.pages[pi].lines.iter().enumerate().filter(|(_, l)| l.kind.in_book() && missing_space_after_marks(&l.text) > 0).filter_map(|(k, l)| {
+                let t = tidy(&l.text);
+                (t != l.text).then_some((k, t))
+            }).collect();
+            self.apply_line_texts(pi, changed, &mut n);
+        }
+        self.cur = cur;
+        self.book_cache = None;
+        self.changed();
+        n
+    }
+
+    /// Put new texts into lines of page `pi`, with one undo step for the page.
+    fn apply_line_texts(&mut self, pi: usize, changed: Vec<(usize, String)>, n: &mut usize) {
+        if changed.is_empty() {
+            return;
+        }
+        let cur = self.cur;
+        self.cur = pi;
+        self.snapshot();
+        self.cur = cur;
+        for (k, t) in changed {
+            self.pr.pages[pi].lines[k].text = t;
+            *n += 1;
+        }
     }
 }
 
@@ -636,11 +696,29 @@ mod tests {
         assert_eq!(tidy("彼は─走った"), "彼は─走った");
         assert_eq!(tidy("彼は───走った"), "彼は───走った");
         assert_eq!(tidy("彼は-----走った"), "彼は─────走った");
-        assert_eq!(tidy("本当!?"), "本当!?");
+        assert_eq!(tidy("本当!?"), "本当！？");
         assert_eq!(tidy("本当!"), "本当！");
-        assert_eq!(tidy("本当！？"), "本当!?");
-        assert_eq!(tidy("本当⁉"), "本当!?");
-        assert_eq!(tidy("えっ!？"), "えっ!?");
+        assert_eq!(tidy("本当！？"), "本当！？");
+        assert_eq!(tidy("本当⁉"), "本当！？");
+        assert_eq!(tidy("えっ!？"), "えっ！？");
+        // after … and in runs of three, half-width marks still become full-width
+        assert_eq!(tidy("「そう…!」"), "「そう…！」");
+        assert_eq!(tidy("えっ!!!」"), "えっ！！！」");
+        // inside a sentence a full-width space follows, never before a bracket or the end
+        assert_eq!(tidy("なんとかなる!なんとな"), "なんとかなる！　なんとな");
+        assert_eq!(tidy("「先生!?それとも"), "「先生！？　それとも");
+        assert_eq!(tidy("あれ? いや"), "あれ？　いや");
+        assert_eq!(tidy("あれ？　いや"), "あれ？　いや");
+        assert_eq!(tidy("セーフ!?……という"), "セーフ！？……という");
+        assert_eq!(tidy("見たか?｜猫《ねこ》だ"), "見たか？　｜猫《ねこ》だ");
+        assert_eq!(tidy("Hello! World?"), "Hello! World?");
+        assert_eq!(missing_space_after_marks("なる！なんとな、えっ？」"), 1);
+        // a style on one … of a pair stays on that one
+        assert_eq!(tidy("今日は《《#ellipsis｜…》》《《#ellipsis-c｜…》》風"), "今日は《《#ellipsis｜…》》《《#ellipsis-c｜…》》風");
+        assert_eq!(tidy("この風《《#ellipsis｜…》》…泣いて"), "この風《《#ellipsis｜…》》…泣いて");
+        assert_eq!(tidy("《《#ellipsis｜…》》…いいよ"), "《《#ellipsis｜…》》…いいよ");
+        assert_eq!(tidy("彼は《《#a｜─》》─走った"), "彼は《《#a｜─》》─走った");
+        assert_eq!(missing_space_after_marks("なる！　なんとな"), 0);
         assert_eq!(tidy("｜漢字《かんじ》・・・"), "｜漢字《かんじ》……");
         assert_eq!(tidy("　台詞"), "　台詞");
     }

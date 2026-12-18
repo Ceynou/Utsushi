@@ -175,10 +175,6 @@ impl App {
     }
 
     pub fn check_view(&mut self, ui: &mut Ui) {
-        let ctx = ui.ctx().clone();
-        if self.ruby.is_none() && !self.modal_open() && !ctx.egui_wants_keyboard_input() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
-            self.check_ruby = !self.check_ruby;
-        }
         if !self.check_ruby {
             self.line_keys(ui);
         }
@@ -188,10 +184,12 @@ impl App {
         self.view_bar(ui, |me, ui| {
             let lines_label = RichText::new(format!("Lines {done}/{total}")).strong();
             let ruby_label = RichText::new(format!("Ruby {r_done}/{r_total}")).strong();
-            if ui.selectable_label(!me.check_ruby, lines_label).on_hover_text("Check each line's text (Tab switches)").clicked() {
+            let switch_key = me.key_label("ruby_check");
+            let switch_tip = if switch_key.is_empty() { "Switch between line and ruby checking".to_string() } else { format!("Switch between line and ruby checking ({switch_key})") };
+            if ui.selectable_label(!me.check_ruby, lines_label).on_hover_text(switch_tip.clone()).clicked() {
                 me.check_ruby = false;
             }
-            if ui.selectable_label(me.check_ruby, ruby_label).on_hover_text("Check only the ruby (furigana) on this page, one reading at a time (Tab switches)").clicked() {
+            if ui.selectable_label(me.check_ruby, ruby_label).on_hover_text(switch_tip).clicked() {
                 me.check_ruby = true;
             }
             let (d, t) = if me.check_ruby { (r_done, r_total) } else { (done, total) };
@@ -228,7 +226,8 @@ impl App {
                     }
                     me.changed();
                 }
-                ui.label(RichText::new("Enter = check & next · arrows move").small().color(MUTED));
+                let key = me.key_label("confirm_next");
+                ui.label(RichText::new(if key.is_empty() { "Check & next · arrows move".to_string() } else { format!("{key} = check & next · arrows move") }).small().color(MUTED));
             } else {
                 ui.separator();
                 if ui.button("✓ All ruby correct").on_hover_text("Mark every reading on this page as checked").clicked() {
@@ -240,36 +239,28 @@ impl App {
                 if ui.button("Split all per kanji").on_hover_text("Every reading on this page that the scan or the rest of the book explains gets one part per kanji; whole-word readings are kept").clicked() {
                     me.split_ruby_auto(false);
                 }
-                ui.label(RichText::new("Enter = correct & next · M per kanji · W whole word · F2 edit").small().color(MUTED));
+                let enter = me.key_label("confirm_next");
+                let per = me.key_label("ruby_per_kanji");
+                let whole = me.key_label("ruby_whole");
+                let edit = me.key_label("edit_line");
+                ui.label(RichText::new(format!("{enter} = correct & next · {per} per kanji · {whole} whole word · {edit} edit")).small().color(MUTED));
             }
         });
         self.bulk_report_bar(ui);
         let area = ui.available_rect_before_wrap().intersect(ui.clip_rect());
-        // zoom with Ctrl+wheel (or a pinch) and + / −
-        let typing = ctx.egui_wants_keyboard_input();
+        // Ctrl+wheel (or a pinch) zooms; keyboard zoom uses the configurable command map.
         let hovered = ui.rect_contains_pointer(area);
-        let (zd, plus, minus) = ui.input_mut(|i| {
-            (
-                if hovered { i.zoom_delta() } else { 1.0 },
-                !typing && (i.consume_key(egui::Modifiers::NONE, Key::Plus) || i.consume_key(egui::Modifiers::NONE, Key::Equals)),
-                !typing && i.consume_key(egui::Modifiers::NONE, Key::Minus),
-            )
-        });
-        let mut z = self.settings.check_zoom * zd;
-        if plus {
-            z *= 1.2;
-        }
-        if minus {
-            z /= 1.2;
-        }
-        if (z - self.settings.check_zoom).abs() > 1e-4 {
-            self.settings.check_zoom = z.clamp(0.3, 5.0);
+        let zd = ui.input(|i| if hovered { i.zoom_delta() } else { 1.0 });
+        if (zd - 1.0).abs() > 1e-4 {
+            self.settings.check_zoom = (self.settings.check_zoom * zd).clamp(0.3, 5.0);
         }
         if self.check_ruby {
             self.check_ruby_cards(ui, area, items);
         } else {
             self.check_lines(ui, area, total);
         }
+        // Check/ruby layouts have now followed the selection in their own virtual lists.
+        self.reveal_selection = false;
     }
 
     fn check_lines(&mut self, ui: &mut Ui, area: Rect, total: usize) {
@@ -447,7 +438,7 @@ impl App {
     }
 
     /// One reading per kanji: from where the furigana sit on the scan, else a kana-aware guess.
-    fn ruby_per_kanji(&mut self, it: &RubyItem) {
+    pub fn ruby_per_kanji(&mut self, it: &RubyItem) {
         if it.loose() || it.base.len() < 2 {
             self.warn("Only a reading over two or more characters can be shared out per character.");
             return;
@@ -476,7 +467,7 @@ impl App {
         self.notify(format!("One reading per character ({how})"));
     }
 
-    fn ruby_whole(&mut self, it: &RubyItem) {
+    pub fn ruby_whole(&mut self, it: &RubyItem) {
         if it.loose() {
             return;
         }
@@ -495,7 +486,11 @@ impl App {
         let all = items.len();
         let items = self.ruby_item_list(items);
         if items.is_empty() {
-            let msg = if all > 0 { "Every reading on this page is checked ✓" } else { "No ruby on this page.\nAdd some in the line editor (Ctrl+R) or with Infer ruby in the Page view." };
+            let msg = if all > 0 {
+                "Every reading on this page is checked ✓".to_string()
+            } else {
+                format!("No ruby on this page.\nAdd some in the line editor ({}) or with Infer ruby in the Page view.", self.key_label("add_ruby"))
+            };
             ui.painter_at(area).text(area.center(), Align2::CENTER_CENTER, msg, FontId::proportional(16.0), MUTED);
             return;
         }
@@ -510,18 +505,20 @@ impl App {
         let mut scroll_to = false;
         let typing = ctx.egui_wants_keyboard_input() || self.modal_open();
         if !typing && self.ruby.is_none() {
-            let (next, prev, enter, del, m, w, f2, ctrl_r) = ui.input_mut(|i| {
+            let specs = crate::keys::commands();
+            let shortcut = |id: &str| specs.iter().find(|c| c.id == id).and_then(|c| crate::keys::command_shortcut(&self.settings, c));
+            let confirm_shortcut = shortcut("confirm_next");
+            let delete_shortcut = shortcut("delete_selection");
+            let edit_shortcut = shortcut("edit_line");
+            let (next, prev, enter, del, f2) = ui.input_mut(|i| {
                 let n = i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) | i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
                 let p = i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) | i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
                 (
                     n,
                     p,
-                    i.consume_key(egui::Modifiers::NONE, Key::Enter),
-                    i.consume_key(egui::Modifiers::NONE, Key::Delete),
-                    i.consume_key(egui::Modifiers::NONE, Key::M),
-                    i.consume_key(egui::Modifiers::NONE, Key::W),
-                    i.consume_key(egui::Modifiers::NONE, Key::F2),
-                    i.consume_key(egui::Modifiers::COMMAND, Key::R),
+                    confirm_shortcut.is_some_and(|s| s.consume(i)),
+                    delete_shortcut.is_some_and(|s| s.consume(i)),
+                    edit_shortcut.is_some_and(|s| s.consume(i)),
                 )
             });
             let it = items[k].clone();
@@ -541,17 +538,8 @@ impl App {
                 self.remove_ruby(&it);
                 return;
             }
-            if m {
-                self.ruby_per_kanji(&it);
-            }
-            if w {
-                self.ruby_whole(&it);
-            }
             if f2 {
                 ctx.memory_mut(|mem| mem.request_focus(egui::Id::unique(("rpart", it.line_id, it.a, 0usize))));
-            }
-            if ctrl_r && !it.loose() {
-                self.open_ruby_range(it.line_id, it.a, it.b, it.reading.clone());
             }
             self.ruby_sel = Some(items[k].key());
             self.sel = Some(items[k].line_id);
@@ -627,6 +615,7 @@ impl App {
                     Some(crate::monoruby::best_split(&p.lines, li, it.a, it.b, &flat, &table, &dict))
                 });
                 let base: String = it.base.iter().collect();
+                let per_key = self.key_label("ruby_per_kanji");
                 let msg = match guess.flatten() {
                     Some((parts, how)) => {
                         let shown: String = it.base.iter().zip(&parts).map(|(c, p)| format!("{c}《{p}》")).collect();
@@ -635,15 +624,15 @@ impl App {
                             crate::monoruby::How::Position => "each kana sits clearly beside its kanji on the scan",
                             crate::monoruby::How::Book => "from readings elsewhere in the book — check it",
                         };
-                        format!("Per kanji (M) would give {shown}: {why}")
+                        format!("Per kanji ({per_key}) would give {shown}: {why}")
                     }
                     None if crate::monoruby::is_jukujikun(&base) => format!("{base} is read as a whole word: kept whole"),
-                    None if dict.is_empty() => "Per kanji (M): no evidence to split it — add a kanji dictionary in Settings".to_string(),
-                    None => "Per kanji (M): the dictionaries and the scan don't show how it splits (or it's read as a whole)".to_string(),
+                    None if dict.is_empty() => format!("Per kanji ({per_key}): no evidence to split it — add a kanji dictionary in Settings"),
+                    None => format!("Per kanji ({per_key}): the dictionaries and the scan don't show how it splits (or it's read as a whole)"),
                 };
                 ui.label(RichText::new(msg).small().color(MUTED));
             }
-            field_focused |= ruby_editor(ui, &it, &mut action, &mut new_reading);
+            field_focused |= ruby_editor(ui, &it, &mut action, &mut new_reading, &self.settings);
         });
         // the list
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
@@ -681,8 +670,9 @@ impl App {
         if let Some((it, r)) = new_reading {
             self.set_group_reading(it.line_id, it.a, r);
         }
-        // Enter in a reading box: correct & next
-        if field_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter)) {
+        // The configured confirm key in a reading box: correct & next.
+        let confirm_shortcut = crate::keys::commands().iter().find(|c| c.id == "confirm_next").and_then(|c| crate::keys::command_shortcut(&self.settings, c));
+        if field_focused && ui.input_mut(|i| confirm_shortcut.is_some_and(|s| s.consume(i))) {
             action = items.iter().find(|i| Some(i.key()) == sel_key).map(|i| (i.clone(), "ok"));
             ctx.memory_mut(|m| {
                 if let Some(f) = m.focused() {
@@ -726,8 +716,9 @@ impl App {
 }
 
 /// The selected ruby card's controls. Returns whether one of its text boxes has the focus.
-fn ruby_editor(ui: &mut Ui, it: &RubyItem, action: &mut Option<(RubyItem, &'static str)>, new_reading: &mut Option<(RubyItem, String)>) -> bool {
+fn ruby_editor(ui: &mut Ui, it: &RubyItem, action: &mut Option<(RubyItem, &'static str)>, new_reading: &mut Option<(RubyItem, String)>, settings: &AppSettings) -> bool {
     let mut focused = false;
+    let key = |id: &str| crate::keys::commands().iter().find(|c| c.id == id).and_then(|c| crate::keys::command_shortcut(settings, c)).map(|s| s.label()).unwrap_or_default();
     if it.loose() {
         ui.label(RichText::new("This furigana box isn't attached to the line beside it.").small().color(MUTED));
         ui.horizontal_wrapped(|ui| {
@@ -789,14 +780,14 @@ fn ruby_editor(ui: &mut Ui, it: &RubyItem, action: &mut Option<(RubyItem, &'stat
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
         if n >= 2 {
             if per {
-                if ui.small_button("One reading (W)").on_hover_text("One reading over the whole word (熟字訓: 今日《きょう》)").clicked() {
+                if ui.small_button(format!("One reading ({})", key("ruby_whole"))).on_hover_text("One reading over the whole word (熟字訓: 今日《きょう》)").clicked() {
                     *action = Some((it.clone(), "whole"));
                 }
-            } else if ui.small_button("Per kanji (M)").on_hover_text("Give each character its own part of the reading, placed from where the furigana sit on the scan").clicked() {
+            } else if ui.small_button(format!("Per kanji ({})", key("ruby_per_kanji"))).on_hover_text("Give each character its own part of the reading, placed from where the furigana sit on the scan").clicked() {
                 *action = Some((it.clone(), "per"));
             }
         }
-        if ui.small_button("Range…").on_hover_text("Change which characters the reading covers (Ctrl+R)").clicked() {
+        if ui.small_button("Range…").on_hover_text(format!("Change which characters the reading covers ({})", key("add_ruby"))).clicked() {
             *action = Some((it.clone(), "range"));
         }
         if ui.small_button("Remove").on_hover_text("No ruby here (Delete)").clicked() {

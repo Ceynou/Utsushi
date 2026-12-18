@@ -15,6 +15,9 @@ pub enum Block {
     /// A line kept where the page put it: `indent` characters lower, or pushed to the end
     /// of the line (a signature, a date: 地付き).
     Placed { text: String, page: usize, indent: u8, end: bool },
+    /// A box shown as its picture from the scan (an ornament such as ✽): where it is on the
+    /// page, the size of one character there, its text as a description, and its indent.
+    LinePicture { page: usize, bbox: BBox, em: f32, alt: String, indent: u8, file: Option<String>, size: PictureSize },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,7 +129,7 @@ fn continues_speech(next: &str) -> bool {
 pub fn split_spoken(text: &str) -> Vec<String> {
     let an = Annotated::parse(text);
     let c = &an.chars;
-    let inside = |k: usize| an.ruby.iter().any(|r| r.0 < k && k < r.1) || an.emph.iter().any(|e| e.0 < k && k < e.1);
+    let inside = |k: usize| an.ruby.iter().any(|r| r.0 < k && k < r.1) || an.emph.iter().any(|e| e.a < k && k < e.b);
     let mut cuts = vec![];
     for k in 1..c.len() {
         let (p, n) = (c[k - 1], c[k]);
@@ -144,7 +147,7 @@ pub fn split_spoken(text: &str) -> Vec<String> {
         let part = Annotated {
             chars: c[s..k].to_vec(),
             ruby: an.ruby.iter().filter(|r| r.0 >= s && r.1 <= k).map(|r| (r.0 - s, r.1 - s, r.2.clone())).collect(),
-            emph: an.emph.iter().filter(|e| e.0 >= s && e.1 <= k).map(|e| (e.0 - s, e.1 - s)).collect(),
+            emph: an.emph.iter().filter(|e| e.a >= s && e.b <= k).map(|e| Emphasis { a: e.a - s, b: e.b - s, style: e.style }).collect(),
         }
         .render();
         if !part.trim().is_empty() {
@@ -201,6 +204,9 @@ pub fn punctuation_issues(book: &Book) -> Vec<Issue> {
             let cs: Vec<char> = t.chars().collect();
             if cs.windows(3).any(|w| matches!(w[1], ',' | '.') && crate::model::is_kanji(w[0]) | is_kana(w[0]) && (crate::model::is_kanji(w[2]) || is_kana(w[2]))) {
                 add("half-width , or . inside Japanese text");
+            }
+            if crate::auto::missing_space_after_marks(t) > 0 {
+                add("no full-width space after ！ or ？ inside a sentence");
             }
             if let Some(i) = cs.iter().position(|&c| c == '「') {
                 if i > 0 && "。！？!?".contains(cs[i - 1]) {
@@ -308,8 +314,18 @@ pub fn build(pr: &Project) -> Book {
         // an author / credit line goes under the page's chapter title, wherever it sits
         let heading_at = page.lines.iter().filter(|l| l.kind.in_book()).position(|l| l.kind == LineKind::Heading);
         let mut pending: Vec<String> = vec![];
+        let page_em = crate::views::page_em(page).unwrap_or_else(|| crate::inkruby::char_size(&page.lines)).max(1.0);
         for (k, l) in page.lines.iter().filter(|l| l.kind.in_book()).enumerate() {
             let text = clean(l.text.trim_end());
+            if l.shows_picture() {
+                // the scan's own picture (or the one the person chose) of this box, kept where the page put it
+                flush(&mut book, &mut para);
+                opener_title = false;
+                let indent = places.iter().find(|b| b.id == l.id).map(|p| p.indent_em.round().clamp(0.0, 10.0) as u8).unwrap_or(0);
+                book.chapters.last_mut().unwrap().blocks.push(Block::LinePicture { page: pi, bbox: l.bbox, em: page_em, alt: plain_text(&text).trim().to_string(), indent, file: l.picture_file.clone(), size: l.picture_size });
+                prev_short = true;
+                continue;
+            }
             if l.kind != LineKind::Heading && !pending.is_empty() {
                 for t in pending.drain(..) {
                     book.chapters.last_mut().unwrap().blocks.push(Block::Placed { text: t, page: pi, indent: 0, end: true });
@@ -398,7 +414,13 @@ pub fn build(pr: &Project) -> Book {
                         }
                         para = Some((t, pi));
                     } else if let Some((p, _)) = para.as_mut() {
-                        p.push_str(text.trim_start_matches(|c: char| c == ' '));
+                        let next = text.trim_start_matches(|c: char| c == ' ');
+                        // a ！ or ？ that ended the scanned line goes on inside the sentence:
+                        // the full-width space the page dropped at the line end comes back
+                        if info.tidy_text && p.ends_with(['！', '？']) && plain_text(next).chars().next().is_some_and(crate::auto::wants_space_after_mark) {
+                            p.push('　');
+                        }
+                        p.push_str(next);
                     }
                     prev_short = short;
                 }
@@ -466,6 +488,7 @@ pub fn to_aozora(pr: &Project, book: &Book) -> String {
                 }
                 Block::Blank => s.push('\n'),
                 Block::Image { page } | Block::Opener { page } => s.push_str(&format!("［＃挿絵（page-{:03}.jpg）入る］\n", page + 1)),
+                Block::LinePicture { alt, indent, .. } => s.push_str(&format!("［＃{}字下げ］{alt}\n", indent)),
                 Block::Placed { text, indent, end, .. } => {
                     if *end {
                         s.push_str(&format!("［＃地付き］{text}\n"));
@@ -521,5 +544,7 @@ mod tests {
         assert!(is.iter().any(|i| i.page == 3 && i.problem.contains("doubled")));
         assert_eq!(crate::auto::tidy("そう言った。。"), "そう言った。");
         assert_eq!(crate::auto::tidy("雨，風"), "雨、風");
+        b.chapters[0].blocks = vec![Block::Para { text: "　えっ！なに？」".into(), page: 4 }];
+        assert!(punctuation_issues(&b).iter().any(|i| i.page == 4 && i.problem.contains("space after")));
     }
 }

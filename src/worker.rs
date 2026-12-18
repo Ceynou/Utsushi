@@ -14,6 +14,10 @@ pub struct Job {
     pub page_index: usize,
     pub page_id: u64,
     pub source: PageSource,
+    /// The page's angle: the scan is turned by it before anything else.
+    pub angle: f32,
+    /// Measure the angle from the text first (a fresh read with automatic straightening).
+    pub find_angle: bool,
     /// Re-read these boxes instead of finding new ones.
     pub keep_boxes: Option<Vec<Line>>,
 }
@@ -32,7 +36,7 @@ pub struct Config {
 
 pub enum Msg {
     Status(String),
-    PageDone { page_id: u64, lines: Vec<Line>, size: (u32, u32), note: Option<String>, stats: PageStats, replace_all_ruby: bool },
+    PageDone { page_id: u64, lines: Vec<Line>, size: (u32, u32), note: Option<String>, stats: PageStats, replace_all_ruby: bool, angle: f32 },
     PageFailed { page_id: u64, error: String },
     Finished { cancelled: bool, pages: usize, skipped: usize, kept_boxes: bool },
 }
@@ -77,7 +81,7 @@ impl Worker {
                         // a crash on one page must not stop the reader (it would wait forever)
                         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_page(&mut engine, &mut charspot, &job, &cfg, &send)));
                         match r {
-                            Ok(Ok((lines, size, note, stats))) => send(Msg::PageDone { page_id: job.page_id, lines, size, note, stats, replace_all_ruby: cfg.replace_all_ruby }),
+                            Ok(Ok((lines, size, note, stats, angle))) => send(Msg::PageDone { page_id: job.page_id, lines, size, note, stats, replace_all_ruby: cfg.replace_all_ruby, angle }),
                             Ok(Err(e)) => send(Msg::PageFailed { page_id: job.page_id, error: format!("{e:#}") }),
                             Err(p) => {
                                 let why = p.downcast_ref::<String>().cloned().or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
@@ -209,11 +213,22 @@ pub fn find_lines(engine: &mut Option<PpOcr>, img: &image::RgbImage, cfg: &Confi
     Ok(lines)
 }
 
-pub fn read_page(engine: &mut Option<PpOcr>, charspot: &mut Option<CharSpot>, job: &Job, cfg: &Config, send: &dyn Fn(Msg)) -> Result<(Vec<Line>, (u32, u32), Option<String>, PageStats)> {
+pub fn read_page(engine: &mut Option<PpOcr>, charspot: &mut Option<CharSpot>, job: &Job, cfg: &Config, send: &dyn Fn(Msg)) -> Result<(Vec<Line>, (u32, u32), Option<String>, PageStats, f32)> {
     let mut img = crate::sources::load_page(&job.source, cfg.pdf_dpi)?;
     let stats = crate::auto::page_stats(&img);
     // Apply black-point and white-point leveling before any detection or OCR
     crate::layout::apply_levels(&mut img, cfg.settings.levels_black, cfg.settings.levels_white);
+    // Turn the page straight: by its angle, or by the tilt measured from its text
+    let mut angle = job.angle;
+    if job.find_angle && job.keep_boxes.is_none() {
+        let vertical = cfg.settings.scan_dir.forced().unwrap_or(cfg.vertical_book);
+        if let Some(a) = crate::skew::estimate(&img, vertical) {
+            angle = a;
+        }
+    }
+    if angle.abs() >= crate::skew::MIN_ANGLE {
+        img = crate::skew::rotate(&img, angle);
+    }
     let size = (img.width(), img.height());
     let (pw, ph) = (size.0 as f32, size.1 as f32);
     let is_fresh = job.keep_boxes.is_none();
@@ -294,5 +309,5 @@ pub fn read_page(engine: &mut Option<PpOcr>, charspot: &mut Option<CharSpot>, jo
     }
     let page_vertical = cfg.settings.scan_dir.forced().or_else(|| lines_vertical(&lines)).unwrap_or(cfg.vertical_book);
     ocr::reading_order(&mut lines, page_vertical);
-    Ok((lines, size, note, stats))
+    Ok((lines, size, note, stats, angle))
 }
